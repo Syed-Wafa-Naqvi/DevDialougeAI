@@ -1371,6 +1371,44 @@ class ChatTestCase(TestCase):
             )
             self.assertEqual(resp_b64.status_code, 413, f"Expected 413 for base64 on {endpoint}, got {resp_b64.status_code}")
 
+    def test_issue_11_cleanup_requirements_templates_warnings_and_logging(self):
+        import warnings
+        from pathlib import Path
+        from llm_engine.router import LLMRouter
+
+        # 1. requirements.txt includes document parser dependencies
+        reqs = (Path(settings.BASE_DIR) / 'requirements.txt').read_text(encoding='utf-8').lower()
+        for pkg in ('pypdf', 'python-docx', 'python-pptx', 'openpyxl'):
+            self.assertIn(pkg, reqs, f"Missing {pkg} in requirements.txt")
+
+        # 2. pricing.html has no nonexistent features
+        pricing_resp = self.client.get('/pricing/')
+        self.assertEqual(pricing_resp.status_code, 200)
+        pricing_html = pricing_resp.content.decode('utf-8')
+        for nonexistent in ('N8N', 'VS Code', 'JetBrains Extensions', 'Real-time Collaborative Mode'):
+            self.assertNotIn(nonexistent, pricing_html)
+
+        # 3. welcome.html lists current model names
+        welcome_resp = self.client.get('/welcome/')
+        self.assertEqual(welcome_resp.status_code, 200)
+        welcome_html = welcome_resp.content.decode('utf-8')
+        self.assertIn('Gemini 2.5 Flash Lite', welcome_html)
+        self.assertIn('Claude Sonnet 5.5', welcome_html)
+        self.assertNotIn('Gemini 2.0 Flash', welcome_html)
+        self.assertNotIn('Claude 3.5 Sonnet', welcome_html)
+
+        # 4. exporter/harness_agent.py compiles with zero SyntaxWarning
+        harness_src = (Path(settings.BASE_DIR) / 'exporter' / 'harness_agent.py').read_text(encoding='utf-8')
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', SyntaxWarning)
+            compile(harness_src, 'exporter/harness_agent.py', 'exec')
+
+        # 5. Router logs a warning instead of silently passing when LLMCallLog creation fails
+        with patch('llm_engine.router.LLMCallLog.objects.create', side_effect=RuntimeError('db busy')):
+            with self.assertLogs('llm_engine.router', level='WARNING') as cm:
+                LLMRouter.generate('hello', provider_name='mock')
+        self.assertTrue(any('LLMCallLog' in line for line in cm.output))
+
 
 class SelfHealingEngineTestCase(TestCase):
     """Unit and integration test suite for DevDialogue AI Autonomous Self-Healing Engine."""

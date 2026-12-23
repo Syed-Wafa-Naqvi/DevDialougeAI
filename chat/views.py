@@ -380,8 +380,8 @@ def _run_job_worker(job_id, provider_name):
                     role='assistant',
                     content=f"### Generation Failed\n\nAn unexpected worker error occurred: {str(worker_err)}"
                 )
-        except Exception:
-            pass
+        except Exception as recovery_err:
+            logger.warning("[JOB WORKER] Failed to record worker failure state for job #%s: %s", job_id, recovery_err)
     finally:
         connection.close()
 
@@ -876,8 +876,8 @@ def send_message_api(request, session_id):
                     return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
                 file_name = data.get('file_name', 'attachment.bin')
                 content_type = data.get('content_type', '')
-            except Exception:
-                pass
+            except Exception as b64_err:
+                logger.warning("[ATTACHMENT] Failed to decode base64 upload: %s", b64_err)
     except RequestDataTooBig:
         return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
     except Exception:
@@ -1148,8 +1148,8 @@ def stream_chat_api(request, session_id):
                     return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
                 file_name = data.get('file_name', 'attachment.bin')
                 content_type = data.get('content_type', '')
-            except Exception:
-                pass
+            except Exception as b64_err:
+                logger.warning("[ATTACHMENT] Failed to decode base64 upload: %s", b64_err)
     except RequestDataTooBig:
         return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
     except Exception:
@@ -1344,8 +1344,8 @@ def cancel_session_api(request, session_id):
         if request.body:
             data = json.loads(request.body)
             request_id = data.get('request_id')
-    except Exception:
-        pass
+    except Exception as parse_err:
+        logger.warning("[CANCEL SESSION] Could not parse JSON cancel payload: %s", parse_err)
     if not request_id:
         request_id = request.POST.get('request_id')
 

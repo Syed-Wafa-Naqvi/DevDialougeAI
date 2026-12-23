@@ -54,8 +54,8 @@ class LLMRouter:
                             claude_key = val
                         elif key_target == 'deepseek':
                             deepseek_key = val
-                except Exception:
-                    pass
+                except Exception as key_err:
+                    logger.warning("[LLM ROUTER] Could not load %s key from user profile: %s", key_target, key_err.__class__.__name__)
 
         # 1. Explicitly requested provider (never silently fall back to another provider if unconfigured)
         if requested == 'free':
@@ -218,8 +218,8 @@ class LLMRouter:
                 prompt_body=prompt[:2000] if log_bodies else None,
                 response_body=result[:2000] if log_bodies else None
             )
-        except Exception:
-            pass
+        except Exception as log_err:
+            logger.warning("[LLM ROUTER] Failed to persist LLMCallLog: %s", log_err)
 
         if not success:
             raise RuntimeError(f"AI generation failed: {err_msg}")

@@ -617,8 +617,8 @@ def settings_view(request):
                 '20,000,000 Monthly Tokens',
                 'Everything in Pro Developer',
                 'Dedicated High-Speed Inference Pipelines',
-                'Real-time Collaborative Mode',
-                'Priority Supervisor Support & Hot-Patching'
+                'Multi-Modal Document Ingestion (PDF, Word, PPT, Excel)',
+                'Priority Support'
             ],
             'is_current': (current_plan == 'premium'),
             'badge': 'Enterprise'

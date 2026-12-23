@@ -126,7 +126,7 @@ class AIHarnessPackager:
             # If runner contains python commands for a dart project or missing asset guard, patch with flutter runner
             if "run.sh" in new_files:
                 run_content = new_files["run.sh"]
-                if "python" in run_content or "pip" in run_content or "grep -E '^\s*-\s*assets/' pubspec.yaml" not in run_content:
+                if "python" in run_content or "pip" in run_content or r"grep -E '^\s*-\s*assets/' pubspec.yaml" not in run_content:
                     new_files["run.sh"] = (
                         "#!/usr/bin/env bash\n"
                         "set -e\n"

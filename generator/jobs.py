@@ -36,8 +36,8 @@ class JobExecutionEngine:
                 if sj.session.status == 'generating':
                     sj.session.status = 'needs_attention'
                     sj.session.save(update_fields=['status'])
-            except Exception:
-                pass
+            except Exception as cleanup_err:
+                logger.warning("[JOB CLEANUP] Failed to update session status for stale job #%s: %s", sj.id, cleanup_err)
 
         active_jobs = session.jobs.filter(status__in=['queued', 'running'])
         if active_jobs.exists():
