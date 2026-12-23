@@ -20,6 +20,9 @@
                 <button type="button" class="btn btn-ghost" style="justify-content: flex-start;" onclick="switchSettingsTab('billing', this)">
                     <i data-lucide="credit-card"></i> Subscription & Plans
                 </button>
+                <button type="button" class="btn btn-ghost" style="justify-content: flex-start;" onclick="switchSettingsTab('keys', this)">
+                    <i data-lucide="key"></i> API Keys
+                </button>
                 <button type="button" class="btn btn-ghost" style="justify-content: flex-start;" onclick="switchSettingsTab('usage', this)">
                     <i data-lucide="bar-chart-2"></i> Usage
                 </button>
@@ -384,6 +387,37 @@
                 </div>
             </div>
 
+            <!-- API Keys Tab -->
+            <div id="tab-keys" class="settings-tab-panel" style="display: none; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-xl); padding: 32px;">
+                <div style="margin-bottom: 24px;">
+                    <h2 style="font-size: var(--text-title-lg); margin-bottom: 6px;">Provider API Keys</h2>
+                    <p style="color: var(--text-2); font-size: var(--text-sm); margin: 0;">Optional personal API keys override shared backend keys for your account. Leave blank to clear a saved key.</p>
+                </div>
+                <form method="POST" action="{% url 'settings' %}" style="display: flex; flex-direction: column; gap: 18px;">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="update_keys">
+                    <div style="background: var(--surface-sunken); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 16px;">
+                        <label for="id_gemini_api_key" style="display: block; font-size: var(--text-sm); font-weight: 600; color: var(--text-1); margin-bottom: 8px;">Google Gemini API Key</label>
+                        <input type="password" id="id_gemini_api_key" name="gemini_api_key" value="{{ profile.get_masked_gemini_key }}" placeholder="AIza..." autocomplete="off" style="width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--text-1); font-family: monospace; font-size: 13px;">
+                    </div>
+                    <div style="background: var(--surface-sunken); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 16px;">
+                        <label for="id_openai_api_key" style="display: block; font-size: var(--text-sm); font-weight: 600; color: var(--text-1); margin-bottom: 8px;">OpenAI API Key</label>
+                        <input type="password" id="id_openai_api_key" name="openai_api_key" value="{{ profile.get_masked_openai_key }}" placeholder="sk-..." autocomplete="off" style="width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--text-1); font-family: monospace; font-size: 13px;">
+                    </div>
+                    <div style="background: var(--surface-sunken); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 16px;">
+                        <label for="id_claude_api_key" style="display: block; font-size: var(--text-sm); font-weight: 600; color: var(--text-1); margin-bottom: 8px;">Anthropic Claude API Key</label>
+                        <input type="password" id="id_claude_api_key" name="claude_api_key" value="{{ profile.get_masked_claude_key }}" placeholder="sk-ant-..." autocomplete="off" style="width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--text-1); font-family: monospace; font-size: 13px;">
+                    </div>
+                    <div style="background: var(--surface-sunken); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 16px;">
+                        <label for="id_deepseek_api_key" style="display: block; font-size: var(--text-sm); font-weight: 600; color: var(--text-1); margin-bottom: 8px;">DeepSeek API Key</label>
+                        <input type="password" id="id_deepseek_api_key" name="deepseek_api_key" value="{{ profile.get_masked_deepseek_key }}" placeholder="sk-..." autocomplete="off" style="width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--text-1); font-family: monospace; font-size: 13px;">
+                    </div>
+                    <div>
+                        <button type="submit" class="btn btn-primary">Save API Keys</button>
+                    </div>
+                </form>
+            </div>
+
             <!-- Usage Tab -->
             <div id="tab-usage" class="settings-tab-panel" style="display: none; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-xl); padding: 32px;">
                 <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 24px; flex-wrap: wrap; gap: 12px;">
@@ -611,6 +645,8 @@
         let initialTab = 'profile';
         if (hash === 'billing' || hash === 'plans' || hash === 'models') {
             initialTab = 'billing';
+        } else if (hash === 'keys') {
+            initialTab = 'keys';
         } else if (hash === 'usage') {
             initialTab = 'usage';
         } else if (hash === 'appearance') {

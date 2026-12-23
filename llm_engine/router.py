@@ -36,32 +36,48 @@ class LLMRouter:
 
         # Allow authenticated users to use their personal BYOK keys saved in profile
         if user and getattr(user, 'is_authenticated', False) and hasattr(user, 'profile'):
-            try:
-                user_openai = user.profile.get_openai_key()
-                if user_openai:
-                    openai_key = user_openai
-            except Exception:
-                pass
-            try:
-                user_gemini = user.profile.get_gemini_key()
-                if user_gemini:
-                    gemini_key = user_gemini
-            except Exception:
-                pass
+            for getter_name, key_target in (
+                ('get_openai_key', 'openai'),
+                ('get_gemini_key', 'gemini'),
+                ('get_claude_key', 'claude'),
+                ('get_deepseek_key', 'deepseek'),
+            ):
+                try:
+                    getter = getattr(user.profile, getter_name, None)
+                    val = getter() if callable(getter) else None
+                    if val:
+                        if key_target == 'openai':
+                            openai_key = val
+                        elif key_target == 'gemini':
+                            gemini_key = val
+                        elif key_target == 'claude':
+                            claude_key = val
+                        elif key_target == 'deepseek':
+                            deepseek_key = val
+                except Exception:
+                    pass
 
-        # 1. Explicitly requested provider
+        # 1. Explicitly requested provider (never silently fall back to another provider if unconfigured)
         if requested == 'free':
             return FreeAIProvider()
         elif requested == 'mock':
             return MockProvider()
-        elif requested == 'gemini' and gemini_key:
-            return GeminiProvider(api_key=gemini_key)
-        elif requested == 'openai' and openai_key:
-            return OpenAIProvider(api_key=openai_key)
-        elif requested == 'claude' and claude_key:
-            return ClaudeProvider(api_key=claude_key)
-        elif requested == 'deepseek' and deepseek_key:
-            return DeepSeekProvider(api_key=deepseek_key)
+        elif requested == 'gemini':
+            if gemini_key:
+                return GeminiProvider(api_key=gemini_key)
+            raise ValueError("Gemini is not configured. Please add a Gemini API key in Settings.")
+        elif requested == 'openai':
+            if openai_key:
+                return OpenAIProvider(api_key=openai_key)
+            raise ValueError("OpenAI is not configured. Please add an OpenAI API key in Settings.")
+        elif requested == 'claude':
+            if claude_key:
+                return ClaudeProvider(api_key=claude_key)
+            raise ValueError("Claude is not configured. Please add a Claude API key in Settings.")
+        elif requested == 'deepseek':
+            if deepseek_key:
+                return DeepSeekProvider(api_key=deepseek_key)
+            raise ValueError("DeepSeek is not configured. Please add a DeepSeek API key in Settings.")
 
         # 2. Check Purpose Routing Table in settings if configured
         purpose_routing = getattr(settings, 'LLM_PURPOSE_ROUTING', {})
@@ -132,8 +148,14 @@ class LLMRouter:
             err_msg = str(e)[:500]
             fallback_used = True
 
-            # Fallback 1: Try Gemini if primary was not Gemini and Gemini key is available
-            gemini_key = os.environ.get('GEMINI_API_KEY')
+            # Fallback 1: Try Gemini if primary was not Gemini and Gemini key is available (user key first)
+            user_gemini_key = None
+            if user and getattr(user, 'is_authenticated', False) and hasattr(user, 'profile'):
+                try:
+                    user_gemini_key = user.profile.get_gemini_key() or None
+                except Exception:
+                    user_gemini_key = None
+            gemini_key = user_gemini_key or os.environ.get('GEMINI_API_KEY')
             if not isinstance(provider, GeminiProvider) and gemini_key:
                 try:
                     gem_fallback = GeminiProvider(api_key=gemini_key)

@@ -412,8 +412,11 @@ class DocumentProcessor:
 
         # Check API key from user profile or settings
         api_key = None
-        if hasattr(user, 'profile') and user.profile.gemini_key:
-            api_key = user.profile.gemini_key
+        if hasattr(user, 'profile'):
+            try:
+                api_key = user.profile.get_gemini_key() or None
+            except Exception:
+                api_key = None
         if not api_key:
             api_key = os.environ.get('GEMINI_API_KEY')
         if not api_key:

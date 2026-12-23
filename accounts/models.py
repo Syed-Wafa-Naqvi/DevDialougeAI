@@ -57,6 +57,8 @@ class Profile(models.Model):
 
     encrypted_openai_key = models.TextField(blank=True, default='')
     encrypted_gemini_key = models.TextField(blank=True, default='')
+    encrypted_claude_key = models.TextField(blank=True, default='')
+    encrypted_deepseek_key = models.TextField(blank=True, default='')
 
     profile_picture = models.ImageField(upload_to='profile_pics/', blank=True, null=True)
 
@@ -77,6 +79,24 @@ class Profile(models.Model):
 
     def get_masked_gemini_key(self) -> str:
         return mask_api_key(self.get_gemini_key())
+
+    def set_claude_key(self, raw_key: str):
+        self.encrypted_claude_key = encrypt_api_key(raw_key)
+
+    def get_claude_key(self) -> str:
+        return decrypt_api_key(self.encrypted_claude_key)
+
+    def get_masked_claude_key(self) -> str:
+        return mask_api_key(self.get_claude_key())
+
+    def set_deepseek_key(self, raw_key: str):
+        self.encrypted_deepseek_key = encrypt_api_key(raw_key)
+
+    def get_deepseek_key(self) -> str:
+        return decrypt_api_key(self.encrypted_deepseek_key)
+
+    def get_masked_deepseek_key(self) -> str:
+        return mask_api_key(self.get_deepseek_key())
 
     def generate_otp(self):
         self.otp = f"{secrets.randbelow(900000) + 100000}"

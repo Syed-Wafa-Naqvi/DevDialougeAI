@@ -289,10 +289,11 @@ def chat_view(request, session_id):
     # Determine available AI providers for dropdown
     import os
     available_providers = ['auto', 'free']
-    has_openai = bool(os.environ.get('OPENAI_API_KEY') or (hasattr(request.user, 'profile') and request.user.profile.get_openai_key()))
-    has_gemini = bool(os.environ.get('GEMINI_API_KEY') or (hasattr(request.user, 'profile') and request.user.profile.get_gemini_key()))
-    has_claude = bool(os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('CLAUDE_API_KEY'))
-    has_deepseek = bool(os.environ.get('DEEPSEEK_API_KEY'))
+    user_profile = getattr(request.user, 'profile', None)
+    has_openai = bool(os.environ.get('OPENAI_API_KEY') or (user_profile and user_profile.get_openai_key()))
+    has_gemini = bool(os.environ.get('GEMINI_API_KEY') or (user_profile and user_profile.get_gemini_key()))
+    has_claude = bool(os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('CLAUDE_API_KEY') or (user_profile and user_profile.get_claude_key()))
+    has_deepseek = bool(os.environ.get('DEEPSEEK_API_KEY') or (user_profile and user_profile.get_deepseek_key()))
 
     if has_gemini:
         available_providers.append('gemini')

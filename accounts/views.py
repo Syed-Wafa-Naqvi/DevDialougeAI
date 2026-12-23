@@ -457,7 +457,12 @@ def get_user_usage_stats(user):
         'next_reset_date': next_month_reset.strftime('%b %d, %Y'),
         'purpose_breakdown': purpose_breakdown,
         'plan_display': profile.get_plan_display() if profile else 'Basic',
-        'has_custom_keys': bool(profile and (profile.encrypted_openai_key or profile.encrypted_gemini_key)),
+        'has_custom_keys': bool(profile and (
+            profile.encrypted_openai_key
+            or profile.encrypted_gemini_key
+            or profile.encrypted_claude_key
+            or profile.encrypted_deepseek_key
+        )),
     }
 
 
@@ -511,21 +516,23 @@ def settings_view(request):
                 return redirect('settings')
 
         elif action == 'update_keys':
-            gemini_key = request.POST.get('gemini_api_key', '').strip()
-            openai_key = request.POST.get('openai_api_key', '').strip()
-            if gemini_key and not gemini_key.startswith('•'):
-                profile.set_gemini_key(gemini_key)
-            elif gemini_key == '':
-                profile.encrypted_gemini_key = ''
-                
-            if openai_key and not openai_key.startswith('•'):
-                profile.set_openai_key(openai_key)
-            elif openai_key == '':
-                profile.encrypted_openai_key = ''
-                
+            key_fields = [
+                ('gemini_api_key', profile.set_gemini_key, 'encrypted_gemini_key'),
+                ('openai_api_key', profile.set_openai_key, 'encrypted_openai_key'),
+                ('claude_api_key', profile.set_claude_key, 'encrypted_claude_key'),
+                ('deepseek_api_key', profile.set_deepseek_key, 'encrypted_deepseek_key'),
+            ]
+            for field_name, setter, attr_name in key_fields:
+                if field_name in request.POST:
+                    raw_val = request.POST.get(field_name, '').strip()
+                    if raw_val and not raw_val.startswith('•'):
+                        setter(raw_val)
+                    elif raw_val == '':
+                        setattr(profile, attr_name, '')
+
             profile.save()
             messages.success(request, "Custom API Keys updated successfully.")
-            return redirect('settings')
+            return redirect('/settings/#keys')
     
     user_form = UserUpdateForm(instance=user)
     password_form = PasswordChangeForm(user=user)

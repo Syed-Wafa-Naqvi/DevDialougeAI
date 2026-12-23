@@ -1,7 +1,7 @@
 import json
 import os
 from unittest.mock import patch, MagicMock
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from llm_engine.router import LLMRouter, MockFallbackProvider
 from llm_engine.providers.claude_provider import ClaudeProvider
 
@@ -89,3 +89,147 @@ class ClaudeProviderTestCase(TestCase):
         provider = ClaudeProvider(api_key='test-key')
         result = provider.generate_completion("greet")
         self.assertEqual(result, "Hello World!")
+
+
+class APIKeysAndProviderSelectionTestCase(TestCase):
+    def setUp(self):
+        from django.contrib.auth.models import User
+        self.user = User.objects.create_user(username='keys_user', email='keys@example.com', password='Password123!')
+        self.user.profile.is_verified = True
+        self.user.profile.save()
+
+    @override_settings(USE_MOCK_LLM=False)
+    def test_each_saved_key_reaches_its_provider_and_available_providers(self):
+        from django.test import Client
+        from accounts.views import get_user_usage_stats
+        from chat.models import Session
+        from llm_engine.providers.gemini_provider import GeminiProvider
+        from llm_engine.providers.openai_provider import OpenAIProvider
+        from llm_engine.providers.claude_provider import ClaudeProvider
+        from llm_engine.providers.deepseek_provider import DeepSeekProvider
+
+        client = Client()
+        client.force_login(self.user)
+        resp = client.post('/settings/', {
+            'action': 'update_keys',
+            'gemini_api_key': 'user-gemini-key-1111',
+            'openai_api_key': 'user-openai-key-2222',
+            'claude_api_key': 'user-claude-key-3333',
+            'deepseek_api_key': 'user-deepseek-key-4444',
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.user.profile.refresh_from_db()
+
+        self.assertEqual(self.user.profile.get_gemini_key(), 'user-gemini-key-1111')
+        self.assertEqual(self.user.profile.get_openai_key(), 'user-openai-key-2222')
+        self.assertEqual(self.user.profile.get_claude_key(), 'user-claude-key-3333')
+        self.assertEqual(self.user.profile.get_deepseek_key(), 'user-deepseek-key-4444')
+        self.assertTrue(self.user.profile.get_masked_claude_key().endswith('3333'))
+        self.assertTrue(self.user.profile.get_masked_deepseek_key().endswith('4444'))
+        self.assertTrue(get_user_usage_stats(self.user)['has_custom_keys'])
+
+        clean_env = {
+            'OPENAI_API_KEY': '',
+            'GEMINI_API_KEY': '',
+            'ANTHROPIC_API_KEY': '',
+            'CLAUDE_API_KEY': '',
+            'DEEPSEEK_API_KEY': '',
+        }
+        with patch.dict(os.environ, clean_env):
+            p_gem = LLMRouter.get_provider('gemini', user=self.user)
+            p_oai = LLMRouter.get_provider('openai', user=self.user)
+            p_cld = LLMRouter.get_provider('claude', user=self.user)
+            p_dsk = LLMRouter.get_provider('deepseek', user=self.user)
+
+            self.assertIsInstance(p_gem, GeminiProvider)
+            self.assertEqual(p_gem.api_key, 'user-gemini-key-1111')
+            self.assertIsInstance(p_oai, OpenAIProvider)
+            self.assertEqual(p_oai.api_key, 'user-openai-key-2222')
+            self.assertIsInstance(p_cld, ClaudeProvider)
+            self.assertEqual(p_cld.api_key, 'user-claude-key-3333')
+            self.assertIsInstance(p_dsk, DeepSeekProvider)
+            self.assertEqual(p_dsk.api_key, 'user-deepseek-key-4444')
+
+            sess = Session.objects.create(user=self.user, mode='mode1', status='active')
+            chat_resp = client.get(f'/chat/{sess.uuid}/')
+            self.assertEqual(chat_resp.status_code, 200)
+            avail = chat_resp.context['available_providers']
+            for expected in ('gemini', 'openai', 'claude', 'deepseek'):
+                self.assertIn(expected, avail)
+
+    @override_settings(USE_MOCK_LLM=False)
+    def test_explicit_provider_without_key_raises_clear_error_while_auto_falls_back(self):
+        from llm_engine.providers.gemini_provider import GeminiProvider
+        from llm_engine.providers.free_provider import FreeAIProvider
+
+        with patch.dict(os.environ, {
+            'GEMINI_API_KEY': 'server-gemini-key',
+            'OPENAI_API_KEY': '',
+            'ANTHROPIC_API_KEY': '',
+            'CLAUDE_API_KEY': '',
+            'DEEPSEEK_API_KEY': '',
+        }):
+            # Explicit Claude with no key must raise clear error, NOT silently return Gemini
+            with self.assertRaises(ValueError) as ctx:
+                LLMRouter.get_provider('claude', user=self.user)
+            self.assertIn('Claude is not configured', str(ctx.exception))
+
+            with self.assertRaises(ValueError) as ctx2:
+                LLMRouter.get_provider('deepseek', user=self.user)
+            self.assertIn('DeepSeek is not configured', str(ctx2.exception))
+
+            # "auto" still falls back to available Gemini key
+            auto_p = LLMRouter.get_provider('auto', user=self.user)
+            self.assertIsInstance(auto_p, GeminiProvider)
+
+        # "auto" with no keys at all still falls back to FreeAIProvider
+        with patch.dict(os.environ, {
+            'GEMINI_API_KEY': '',
+            'OPENAI_API_KEY': '',
+            'ANTHROPIC_API_KEY': '',
+            'CLAUDE_API_KEY': '',
+            'DEEPSEEK_API_KEY': '',
+        }):
+            auto_free = LLMRouter.get_provider('auto', user=self.user)
+            self.assertIsInstance(auto_free, FreeAIProvider)
+
+    @override_settings(USE_MOCK_LLM=False)
+    def test_generate_gemini_fallback_uses_user_key_before_server_key(self):
+        self.user.profile.set_gemini_key('user-personal-gemini-key')
+        self.user.profile.set_claude_key('user-claude-key')
+        self.user.profile.save()
+
+        used_gemini_keys = []
+
+        def fake_gemini_completion(self_gem, prompt, system_prompt=None, temperature=0.7):
+            used_gemini_keys.append(self_gem.api_key)
+            return "fallback reply"
+
+        with patch.dict(os.environ, {'GEMINI_API_KEY': 'server-gemini-key', 'ANTHROPIC_API_KEY': '', 'CLAUDE_API_KEY': ''}), \
+             patch('llm_engine.providers.claude_provider.ClaudeProvider.generate_completion', side_effect=RuntimeError("Claude down")), \
+             patch('llm_engine.providers.gemini_provider.GeminiProvider.generate_completion', fake_gemini_completion):
+            out = LLMRouter.generate("hello", provider_name='claude', user=self.user)
+
+        self.assertEqual(out, "fallback reply")
+        self.assertEqual(used_gemini_keys, ['user-personal-gemini-key'])
+
+    def test_document_processor_multimodal_vision_uses_get_gemini_key(self):
+        from chat.document_processor import DocumentProcessor
+
+        self.user.profile.set_gemini_key('user-vision-gemini-key')
+        self.user.profile.save()
+
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps({
+            "candidates": [{"content": {"parts": [{"text": "Extracted UI"}]}}]
+        }).encode('utf-8')
+        mock_resp.__enter__.return_value = mock_resp
+        mock_resp.__exit__.return_value = False
+
+        with patch.dict(os.environ, {'GEMINI_API_KEY': ''}), \
+             patch('urllib.request.urlopen', return_value=mock_resp) as mock_open:
+            extracted = DocumentProcessor._call_multimodal_vision(b'fakeimg', 'screen.png', 'PNG', user=self.user)
+
+        self.assertEqual(extracted, "Extracted UI")
+        req = mock_open.call_args.args[0]
+        self.assertEqual(req.get_header('X-goog-api-key'), 'user-vision-gemini-key')
