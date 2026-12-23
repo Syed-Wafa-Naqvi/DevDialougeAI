@@ -698,7 +698,7 @@ def stream_agent_response(
         else:
             active_job, response_text = _trigger_generation_job(session, user, provider_name, run_async=True)
         
-    elif CompletenessEngine.should_synthesize_summary(history, user_content, provider_name=provider_name):
+    elif CompletenessEngine.should_synthesize_summary(history, user_content, provider_name=provider_name, session=session, user=user):
         yield format_sse(AgentEvent.thinking(
             step_id="step_srs",
             title="Synthesizing Software Requirements Specification (SRS)",

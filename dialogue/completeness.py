@@ -46,9 +46,9 @@ class CompletenessEngine:
             resp = LLMRouter.generate(prompt=prompt, system_prompt=system_prompt, provider_name=provider_name, purpose='completeness', session=session, user=user)
             clean_resp = str(resp).strip()
             
-            # If the model returned an integer number directly (e.g. "100" or "85")
-            num_match = re.search(r'\b([0-9]{1,3})\b', clean_resp)
-            if num_match and '{' not in clean_resp:
+            # Accept a plain number only if the whole reply is a number (optionally "85%" or "85/100")
+            num_match = re.fullmatch(r'([0-9]{1,3})(?:\s*%|\s*/\s*100)?', clean_resp)
+            if num_match:
                 score = min(max(int(num_match.group(1)), 0), 100)
                 return {
                     'score': score,
@@ -142,7 +142,7 @@ class CompletenessEngine:
         kw_score = cls._calculate_keyword_fallback_score(conversation_history)
         if kw_score < 50:
             return False
-        score = cls.calculate_score(conversation_history, provider_name=provider_name)
+        score = cls.calculate_score(conversation_history, provider_name=provider_name, session=session, user=user)
         return score >= threshold
 
 

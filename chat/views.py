@@ -979,7 +979,7 @@ def send_message_api(request, session_id):
                         active_job, response_text = _start_mode2_task(session, request.user, provider_name, 'next_module', run_async=run_async)
                     else:
                         active_job, response_text = _trigger_generation_job(session, request.user, provider_name, run_async=run_async)
-                elif CompletenessEngine.should_synthesize_summary(history, user_content, provider_name=provider_name):
+                elif CompletenessEngine.should_synthesize_summary(history, user_content, provider_name=provider_name, session=session, user=request.user):
                     response_text = SRSSynthesizer.synthesize_summary(history, is_mode2=(session.mode == 'mode2'), provider_name=provider_name, session=session, user=request.user)
                     session.summary_text = response_text
                     session.save(update_fields=['summary_text'])
@@ -1054,7 +1054,7 @@ def send_message_api(request, session_id):
         }
     else:
         try:
-            updated_eval = CompletenessEngine.evaluate_rubric(history, provider_name=provider_name)
+            updated_eval = CompletenessEngine.evaluate_rubric(history, provider_name=provider_name, session=session, user=request.user)
             comp_score = updated_eval.get('score', 0)
             rubric_cats = updated_eval.get('categories', {})
         except Exception:
