@@ -276,30 +276,13 @@ def stream_agent_response(
         for m in assist_msgs
     ) or bool(session.summary_text) or session.status in ('srs_ready', 'plan_draft', 'plan_approved', 'generating', 'ready', 'needs_attention', 'completed')
 
-    # Detect code demand or affirmative approval
-    confirmation_msg = user_content.lower().strip()
-    is_approval = False
-    if action in ('generate', 'approve_module'):
-        is_approval = True
-    elif action != 'changes':
-        strict_approval_patterns = [
-            r'^(yes|y|proceed|approve|confirm|ok|okay|sure|go ahead|looks good|looks great|lgtm|perfect|fine|accepted|approved)[.!]?$',
-            r'^(proceed|start|begin|go ahead)\s+(with\s+)?(generation|code|building|all files|project)[.!]?$',
-            r'^(generate|build)\s+(the\s+)?(code|files|codebase|project|all files)[.!]?$',
-            r'^(yes|sure|okay|yep|yup)[,\s]+(please\s+)?(proceed|generate|build|start|go ahead)(\s+(and|&)\s+(generate|build|proceed))?(\s+(with\s+)?(it|code|generation|the files|files|all files|the codebase|project))?[.!]?$',
-            r'^proceed with code generation and build all project files[.!]?$'
-        ]
-        if any(re.match(pat, confirmation_msg) for pat in strict_approval_patterns):
-            is_approval = True
-        elif re.match(r'^(yes|yep|yup|yeah|sure|ok|okay|approved?|proceed|go ahead|continue|next|looks good|lgtm)\b', confirmation_msg) and not re.search(r'\b(add|change|update|modify|instead|remove)\b', confirmation_msg):
-            is_approval = True
-
-    code_demand_triggers = [
-        "provide me all files", "provide all files", "give me all files", "give me the files",
-        "don't ask more questions", "no more questions", "all files at once", "give me the code",
-        "give code", "generate files", "just code", "stop asking questions"
-    ]
-    is_direct_code_demand = any(trig in user_content.lower() for trig in code_demand_triggers)
+    # Detect code demand or affirmative approval using shared classifier
+    from chat.approval import detect_generation_approval
+    is_approval, is_direct_code_demand = detect_generation_approval(
+        user_content,
+        action=action,
+        assist_msgs=assist_msgs,
+    )
 
     yield format_sse(AgentEvent.tool_result(
         call_id="tool_intent",

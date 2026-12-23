@@ -955,55 +955,19 @@ def send_message_api(request, session_id):
                 for m in assist_msgs
             ) or bool(session.summary_text) or session.status in ('srs_ready', 'plan_draft', 'plan_approved', 'generating', 'ready', 'needs_attention', 'completed')
             
-            if has_summary:
-                is_approval = False
-                if action in ('generate', 'approve_module'):
-                    is_approval = True
-                elif action == 'changes':
-                    is_approval = False
-                else:
-                    confirmation_msg = user_content.lower().strip()
-                    has_negation = bool(re.search(r'\b(no|not|don\'?t|never|wait|stop|hold|cancel|refuse)\b', confirmation_msg))
-                    if action is None and not has_negation:
-                        # Strict affirmative match: user's input is a dedicated approval command or affirmative phrase
-                        strict_approval_patterns = [
-                            r'^(yes|y|proceed|approve|confirm|ok|okay|sure|go ahead|looks good|looks great|lgtm|perfect|fine|accepted|approved)[.!]?$',
-                            r'^(proceed|start|begin|go ahead)\s+(with\s+)?(generation|code|building|all files|project)[.!]?$',
-                            r'^(generate|build)\s+(the\s+)?(code|files|codebase|project|all files)[.!]?$',
-                            r'^(yes|sure|okay|yep|yup)[,\s]+(please\s+)?(proceed|generate|build|start|go ahead)(\s+(and|&)\s+(generate|build|proceed))?(\s+(with\s+)?(it|code|generation|the files|files|all files|the codebase|project))?[.!]?$',
-                            r'^proceed with code generation and build all project files[.!]?$'
-                        ]
-                        if any(re.match(pat, confirmation_msg) for pat in strict_approval_patterns):
-                            is_approval = True
-                        # "yes, proceed with the first module" / "ok continue": affirmative opener and no
-                        # change request inside ("yes, but add an admin panel" stays a change request)
-                        elif re.match(r'^(yes|yep|yup|yeah|sure|ok|okay|approved?|proceed|go ahead|continue|next|looks good|lgtm)\b', confirmation_msg) \
-                                and not re.search(_CHANGE_VERBS, confirmation_msg):
-                            is_approval = True
+            from chat.approval import detect_generation_approval
+            is_approval, is_direct_code_demand = detect_generation_approval(
+                user_content,
+                action=action,
+                assist_msgs=assist_msgs,
+            )
 
+            if has_summary:
                 if session.mode == 'mode1':
                     active_job, response_text = _handle_mode1_message(session, user_content, action, is_approval, provider_name, run_async, history, request.user)
                 else:
                     active_job, response_text = _handle_mode2_message(session, user_content, action, is_approval, provider_name, history, request.user, run_async=run_async)
             else:
-                # Check if user explicitly demanded code/files or agreed to generation prompt
-                code_demand_triggers = [
-                    "provide me all files", "provide all files", "give me all files", "give me the files",
-                    "don't ask more questions", "no more questions", "all files at once", "give me the code",
-                    "give code", "generate files", "just code", "stop asking questions"
-                ]
-                is_direct_code_demand = any(trig in user_content.lower() for trig in code_demand_triggers)
-
-                if not is_direct_code_demand and assist_msgs:
-                    last_assist_text = assist_msgs[-1]['content'].lower()
-                    asked_to_proceed = any(p in last_assist_text for p in [
-                        "proceed", "generate the files", "generate the complete", "ready to proceed", 
-                        "generate your", "shall i generate", "should i proceed", "bring this architecture"
-                    ])
-                    user_words = set(re.findall(r'\b\w+\b', user_content.lower()))
-                    if asked_to_proceed and any(w in user_words for w in ['sure', 'yes', 'yup', 'yeah', 'ok', 'okay', 'proceed', 'build', 'generate', 'go ahead']):
-                        is_direct_code_demand = True
-
                 if is_direct_code_demand:
                     if session.mode == 'mode2':
                         # Build summary + plan now (fast enough), generate Module 1 in the background

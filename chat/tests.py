@@ -104,6 +104,57 @@ class ChatTestCase(TestCase):
         res_404 = self.client.get('/chat/00000000-0000-0000-0000-000000000000/')
         self.assertEqual(res_404.status_code, 404)
 
+    @patch('chat.views._trigger_generation_job')
+    def test_approval_negation_and_code_demand_consistent_across_send_and_stream(self, mock_trigger):
+        mock_trigger.return_value = (None, "### Codebase Generation Started")
+
+        def run_endpoint(endpoint_kind, phrase, with_summary=False):
+            mock_trigger.reset_mock()
+            session = Session.objects.create(
+                user=self.user,
+                mode='mode1',
+                status='srs_ready' if with_summary else 'active',
+                summary_text='### Project Requirements Summary\n- Todo app' if with_summary else '',
+            )
+            Message.objects.create(session=session, role='user', content='Build a todo app')
+            Message.objects.create(
+                session=session,
+                role='assistant',
+                content=(
+                    '### Project Requirements Summary\n- Todo app\nReady to proceed and generate the files?'
+                    if with_summary
+                    else 'Great! Should I proceed and generate the files now?'
+                ),
+            )
+            if endpoint_kind == 'send':
+                resp = self.client.post(
+                    f'/api/chat/{session.id}/send/',
+                    data={'message': phrase, 'provider': 'mock', 'sync': 'true'},
+                )
+                self.assertEqual(resp.status_code, 200)
+            else:
+                resp = self.client.post(
+                    f'/api/chat/{session.id}/stream/',
+                    data=json.dumps({'message': phrase, 'provider': 'mock', 'sync': True}),
+                    content_type='application/json',
+                )
+                self.assertEqual(resp.status_code, 200)
+                b"".join(resp.streaming_content)
+            return mock_trigger.called
+
+        for endpoint in ('send', 'stream'):
+            for with_summary in (False, True):
+                for neg_phrase in ("no, don't generate it yet", "wait, not yet", "No, don't proceed"):
+                    self.assertFalse(
+                        run_endpoint(endpoint, neg_phrase, with_summary=with_summary),
+                        f"Negated phrase '{neg_phrase}' should NOT start generation on {endpoint} (with_summary={with_summary})"
+                    )
+                for pos_phrase in ("yes, proceed", "don't ask more questions, give me the code", "no more questions"):
+                    self.assertTrue(
+                        run_endpoint(endpoint, pos_phrase, with_summary=with_summary),
+                        f"Approval/code-demand phrase '{pos_phrase}' SHOULD start generation on {endpoint} (with_summary={with_summary})"
+                    )
+
     def test_send_message_api(self):
         session = Session.objects.create(user=self.user, mode='mode1', status='active')
         response = self.client.post(
