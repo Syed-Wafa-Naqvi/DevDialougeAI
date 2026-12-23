@@ -71,6 +71,26 @@ class JobExecutionEngine:
 
 
     @classmethod
+    def mark_job_cancelled(cls, job: Job, reason: str = "Job cancelled by user.") -> Job:
+        """
+        Shared helper that marks a job as cancelled and moves its session out of
+        an active build state ('generating', 'verifying', 'repairing') back to 'srs_ready'.
+        """
+        from django.utils import timezone
+        job.status = 'cancelled'
+        job.cancel_requested = True
+        job.updated_at = timezone.now()
+        job.save(update_fields=['status', 'cancel_requested', 'updated_at'])
+        job.log_event('info', reason)
+
+        session = job.session
+        session.refresh_from_db()
+        if session.status in ('generating', 'verifying', 'repairing'):
+            session.status = 'srs_ready'
+            session.save(update_fields=['status'])
+        return job
+
+    @classmethod
     def run_job(cls, job_id: int, provider_name: str = None) -> Job:
         """
         Executes the job pipeline based on job_type.
@@ -130,10 +150,7 @@ class JobExecutionEngine:
         # Check cancellation
         job.refresh_from_db()
         if job.cancel_requested:
-            job.status = 'cancelled'
-            job.updated_at = timezone.now()
-            job.save(update_fields=['status', 'updated_at'])
-            job.log_event('info', "Job cancelled by user.")
+            cls.mark_job_cancelled(job, "Job cancelled by user.")
             return
 
         plan_obj = PlanGenerator.generate_plan(srs_summary, session, provider_name=provider_name)
@@ -195,10 +212,7 @@ class JobExecutionEngine:
             # Check cancellation between files
             job.refresh_from_db()
             if job.cancel_requested:
-                job.status = 'cancelled'
-                job.updated_at = timezone.now()
-                job.save(update_fields=['status', 'updated_at'])
-                job.log_event('info', f"Job cancelled by user while writing '{file_path}'.")
+                cls.mark_job_cancelled(job, f"Job cancelled by user while writing '{file_path}'.")
                 logger.warning("[CODEGEN CANCELLED] User cancelled while writing '%s'", file_path)
                 return
 
@@ -263,9 +277,18 @@ class JobExecutionEngine:
                             defaults={'content': '', 'status': 'verified', 'current_version': 1}
                         )
 
+        # Check cancellation before verification phase
+        job.refresh_from_db()
+        if job.cancel_requested:
+            cls.mark_job_cancelled(job, "Job cancelled by user before verification.")
+            logger.warning("[CODEGEN CANCELLED] User cancelled before verification phase.")
+            return
+
         # Verification & Automated Self-Repair Loop Phase
         UniversalProjectHarmonizer.harmonize(generated_files, project_name)
         SessionStateMachine.transition_to(session, 'verifying')
+        job.updated_at = timezone.now()
+        job.save(update_fields=['updated_at'])
         job.log_event('info', "Running pre-flight compiler verification and repair loop...")
         logger.info("[VERIFICATION PHASE] Starting pre-flight verification & repair loop for Session #%s (%d files)...", session.id, len(generated_files))
 
@@ -274,8 +297,14 @@ class JobExecutionEngine:
             files_dict=generated_files,
             plan_data=plan_data,
             max_attempts=4,
-            provider_name=provider_name
+            provider_name=provider_name,
+            job=job
         )
+
+        if repair_res.get('status') == 'cancelled':
+            cls.mark_job_cancelled(job, "Job cancelled by user during repair loop.")
+            logger.warning("[CODEGEN CANCELLED] User cancelled during repair loop.")
+            return
 
         # Sync all repaired files back into ProjectFile records
         for r_path, r_content in repair_res['files'].items():

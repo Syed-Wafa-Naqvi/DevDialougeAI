@@ -396,6 +396,172 @@ class Phase5JobsEngineTestCase(TestCase):
                 f"Expected assets/images/.gitkeep in ZIP, got: {names}"
             )
 
+    def test_cancel_mid_generation_via_job_api_and_worker(self):
+        from unittest.mock import patch
+        from django.test import Client
+        from chat.models import ProjectPlan, Message
+        from chat.views import _run_job_worker
+        from generator.jobs import JobExecutionEngine
+
+        self.user.profile.is_verified = True
+        self.user.profile.save()
+        client = Client()
+        client.force_login(self.user)
+
+        plan_data = {
+            "project_name": "cancel_job_app",
+            "tech_stack": "Python",
+            "files": [
+                {"path": "app/a.py", "role": "Module A", "dependencies": [], "exports": ["a"]},
+                {"path": "app/b.py", "role": "Module B", "dependencies": [], "exports": ["b"]},
+            ],
+        }
+        ProjectPlan.objects.create(
+            session=self.session,
+            plan_data=plan_data,
+            generation_order=['app/a.py', 'app/b.py'],
+            status='approved',
+        )
+        self.session.status = 'plan_approved'
+        self.session.save()
+
+        job = JobExecutionEngine.create_job(self.session, self.user, 'generate')
+
+        def fake_gen(module_name, **kwargs):
+            if module_name == 'app/a.py':
+                # User cancels mid-generation via /api/jobs/<id>/cancel/
+                resp = client.post(f'/api/jobs/{job.id}/cancel/')
+                self.assertEqual(resp.status_code, 200)
+                return "def a():\n    return 1\n"
+            return "def b():\n    return 2\n"
+
+        with patch('generator.code_builder.CodeBuilder.generate_code_for_module', side_effect=fake_gen):
+            _run_job_worker(job.id, 'mock')
+
+        job.refresh_from_db()
+        self.session.refresh_from_db()
+        self.assertEqual(job.status, 'cancelled')
+        self.assertEqual(self.session.status, 'srs_ready')
+        self.assertTrue(ProjectFile.objects.filter(session=self.session, path='app/a.py').exists())
+        self.assertFalse(ProjectFile.objects.filter(session=self.session, path='app/b.py').exists())
+
+        last_msg = Message.objects.filter(session=self.session, role='assistant').last()
+        self.assertIsNotNone(last_msg)
+        self.assertIn('Generation cancelled', last_msg.content)
+        self.assertNotIn('Codebase Ready', last_msg.content)
+
+    def test_cancel_mid_generation_via_session_api_and_sync_trigger(self):
+        from unittest.mock import patch
+        from django.test import Client
+        from chat.models import ProjectPlan
+        from chat.views import _trigger_generation_job
+
+        self.user.profile.is_verified = True
+        self.user.profile.save()
+        client = Client()
+        client.force_login(self.user)
+
+        plan_data = {
+            "project_name": "cancel_sess_app",
+            "tech_stack": "Python",
+            "files": [
+                {"path": "app/a.py", "role": "Module A", "dependencies": [], "exports": ["a"]},
+                {"path": "app/b.py", "role": "Module B", "dependencies": [], "exports": ["b"]},
+            ],
+        }
+        ProjectPlan.objects.create(
+            session=self.session,
+            plan_data=plan_data,
+            generation_order=['app/a.py', 'app/b.py'],
+            status='approved',
+        )
+        self.session.status = 'plan_approved'
+        self.session.save()
+
+        def fake_gen(module_name, **kwargs):
+            if module_name == 'app/a.py':
+                resp = client.post(f'/api/session/{self.session.uuid}/cancel/')
+                self.assertEqual(resp.status_code, 200)
+                return "def a():\n    return 1\n"
+            return "def b():\n    return 2\n"
+
+        with patch('generator.code_builder.CodeBuilder.generate_code_for_module', side_effect=fake_gen):
+            job, response_text = _trigger_generation_job(self.session, self.user, 'mock', run_async=False)
+
+        job.refresh_from_db()
+        self.session.refresh_from_db()
+        self.assertEqual(job.status, 'cancelled')
+        self.assertEqual(self.session.status, 'srs_ready')
+        self.assertIn('Generation cancelled', response_text)
+        self.assertNotIn('Codebase Ready', response_text)
+
+    def test_cancel_before_verification_and_repair_loop_cancellation_and_heartbeat(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+        from django.utils import timezone
+        from chat.models import ProjectPlan, Job
+        from generator.jobs import JobExecutionEngine
+        from generator.repair import CodeRepairEngine
+
+        # Part A: cancel requested right after last file, before verification
+        plan_data = {
+            "project_name": "cancel_verif_app",
+            "tech_stack": "Python",
+            "files": [{"path": "app/only.py", "role": "Only", "dependencies": [], "exports": ["only"]}],
+        }
+        ProjectPlan.objects.create(
+            session=self.session,
+            plan_data=plan_data,
+            generation_order=['app/only.py'],
+            status='approved',
+        )
+        self.session.status = 'plan_approved'
+        self.session.save()
+
+        job = JobExecutionEngine.create_job(self.session, self.user, 'generate')
+
+        def fake_gen_cancel_last(module_name, **kwargs):
+            Job.objects.filter(id=job.id).update(cancel_requested=True)
+            return "def only():\n    return 1\n"
+
+        with patch('generator.code_builder.CodeBuilder.generate_code_for_module', side_effect=fake_gen_cancel_last), \
+             patch('generator.repair.CodeRepairEngine.run_repair_loop') as mock_repair:
+            executed = JobExecutionEngine.run_job(job.id, provider_name='mock')
+
+        self.session.refresh_from_db()
+        self.assertEqual(executed.status, 'cancelled')
+        self.assertEqual(self.session.status, 'srs_ready')
+        mock_repair.assert_not_called()
+
+        # Part B: repair loop updates job.updated_at and stops between repair attempts when cancelled
+        job2 = JobExecutionEngine.create_job(self.session, self.user, 'repair')
+        old_ts = timezone.now() - timedelta(minutes=10)
+        Job.objects.filter(id=job2.id).update(status='running', updated_at=old_ts)
+        job2.refresh_from_db()
+
+        call_count = {'n': 0}
+
+        def fake_llm_repair(*args, **kwargs):
+            call_count['n'] += 1
+            # Request cancellation during attempt 1 so attempt 2 must not run
+            Job.objects.filter(id=job2.id).update(cancel_requested=True)
+            return "not valid json"
+
+        broken_files = {"app/broken.py": "def bad(:\n    pass\n"}
+        with patch('llm_engine.router.LLMRouter.generate', side_effect=fake_llm_repair):
+            res = CodeRepairEngine.run_repair_loop(
+                session=self.session,
+                files_dict=broken_files,
+                max_attempts=3,
+                provider_name='mock',
+                job=job2,
+            )
+
+        job2.refresh_from_db()
+        self.assertEqual(res['status'], 'cancelled')
+        self.assertEqual(call_count['n'], 1)
+        self.assertGreater(job2.updated_at, old_ts)
+
 
 class Phase6ContextAndRubricTestCase(TestCase):
     def setUp(self):

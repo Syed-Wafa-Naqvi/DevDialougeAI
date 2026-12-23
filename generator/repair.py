@@ -25,7 +25,23 @@ class CodeRepairEngine:
     )
 
     @classmethod
-    def run_repair_loop(cls, session, files_dict: dict, plan_data: dict = None, max_attempts: int = 3, provider_name: str = None) -> dict:
+    def _heartbeat_and_check_cancel(cls, job) -> bool:
+        """
+        Refreshes job.cancel_requested and updates job.updated_at so long-running
+        repair loops are not marked stale/timed-out. Returns True if cancelled.
+        """
+        if job is None:
+            return False
+        from django.utils import timezone
+        job.refresh_from_db(fields=['cancel_requested'])
+        if job.cancel_requested:
+            return True
+        job.updated_at = timezone.now()
+        job.save(update_fields=['updated_at'])
+        return False
+
+    @classmethod
+    def run_repair_loop(cls, session, files_dict: dict, plan_data: dict = None, max_attempts: int = 3, provider_name: str = None, job=None) -> dict:
         """
         Executes the static verification and automated self-repair loop.
         Returns a dict: {'status': str, 'files': dict, 'attempts': int, 'verification': dict, 'honest_message': str}
@@ -33,6 +49,15 @@ class CodeRepairEngine:
         current_files = dict(files_dict)
         attempts = 0
         user = getattr(session, 'user', None)
+
+        if cls._heartbeat_and_check_cancel(job):
+            return {
+                'status': 'cancelled',
+                'files': current_files,
+                'attempts': attempts,
+                'verification': {'passed': False, 'error_count': 0, 'warning_count': 0, 'issues': []},
+                'honest_message': 'Generation cancelled by user.'
+            }
 
         # Pre-flight project harmonization
         UniversalProjectHarmonizer.harmonize(current_files)
@@ -64,6 +89,15 @@ class CodeRepairEngine:
         logger.info("[AUTO-REPAIR LOOP STARTED] Initial errors to resolve: %d | Max attempts: %d", len(prev_fingerprints), max_attempts)
 
         while attempts < max_attempts:
+            if cls._heartbeat_and_check_cancel(job):
+                return {
+                    'status': 'cancelled',
+                    'files': current_files,
+                    'attempts': attempts,
+                    'verification': initial_verif,
+                    'honest_message': 'Generation cancelled by user.'
+                }
+
             attempts += 1
             failing_issues = [i for i in initial_verif['issues'] if i['severity'] == 'error']
             logger.info("[REPAIR ATTEMPT %d/%d] Targeting %d errors...", attempts, max_attempts, len(failing_issues))
@@ -78,6 +112,15 @@ class CodeRepairEngine:
                 session=session,
                 user=getattr(session, 'user', None)
             )
+
+            if cls._heartbeat_and_check_cancel(job):
+                return {
+                    'status': 'cancelled',
+                    'files': current_files,
+                    'attempts': attempts,
+                    'verification': initial_verif,
+                    'honest_message': 'Generation cancelled by user.'
+                }
 
             try:
                 payload = EditProtocolEngine.parse_payload(raw_resp)

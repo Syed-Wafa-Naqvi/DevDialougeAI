@@ -325,6 +325,33 @@ def chat_view(request, session_id):
         'available_providers': available_providers,
     })
 
+def _format_job_completion_message(job, session) -> str:
+    if job.status == 'cancelled':
+        saved_count = session.project_files.count()
+        unit = "file was" if saved_count == 1 else "files were"
+        return (
+            "### Generation Cancelled\n\n"
+            f"Generation cancelled. {saved_count} {unit} saved."
+        )
+    if job.status == 'failed':
+        return (
+            "### Codebase Generation Encountered an Issue\n\n"
+            f"{job.error_message or 'The build engine encountered an error while generating project files.'}\n\n"
+            "Please try again or request modifications to your requirements."
+        )
+    if session.status == 'needs_attention':
+        return (
+            "### Complete Project Codebase Ready (Verification Warnings Remain)\n\n"
+            f"{job.result_summary or 'All project files have been planned and generated, but some static verification checks need attention.'}\n\n"
+            "You can inspect each file in the workspace file tree on the right, view verification issues in the Checks panel, and download the project ZIP."
+        )
+    return (
+        "### Complete Project Codebase Ready\n\n"
+        f"{job.result_summary or 'All project files have been planned, generated, and verified.'}\n\n"
+        "You can inspect each file in the workspace file tree on the right, view the architecture plan and verification checks, and download your turnkey project ZIP."
+    )
+
+
 def _run_job_worker(job_id, provider_name):
     from django.db import connection
     from generator.jobs import JobExecutionEngine
@@ -334,24 +361,7 @@ def _run_job_worker(job_id, provider_name):
         j.refresh_from_db()
         sess = j.session
         sess.refresh_from_db()
-        if j.status == 'failed':
-            msg_text = (
-                "### Codebase Generation Encountered an Issue\n\n"
-                f"{j.error_message or 'The build engine encountered an error while generating project files.'}\n\n"
-                "Please try again or request modifications to your requirements."
-            )
-        elif sess.status == 'needs_attention':
-            msg_text = (
-                "### Complete Project Codebase Ready (Verification Warnings Remain)\n\n"
-                f"{j.result_summary or 'All project files have been planned and generated, but some static verification checks need attention.'}\n\n"
-                "You can inspect each file in the workspace file tree on the right, view verification issues in the Checks panel, and download the project ZIP."
-            )
-        else:
-            msg_text = (
-                "### Complete Project Codebase Ready\n\n"
-                f"{j.result_summary or 'All project files have been planned, generated, and verified.'}\n\n"
-                "You can inspect each file in the workspace file tree on the right, view the architecture plan and verification checks, and download your turnkey project ZIP."
-            )
+        msg_text = _format_job_completion_message(j, sess)
         Message.objects.create(session=sess, role='assistant', content=msg_text)
     except Exception as worker_err:
         try:
@@ -391,24 +401,7 @@ def _trigger_generation_job(session, user, provider_name, run_async=True):
         JobExecutionEngine.run_job(job.id, provider_name=provider_name)
         job.refresh_from_db()
         session.refresh_from_db()
-        if job.status == 'failed':
-            response_text = (
-                "### Codebase Generation Encountered an Issue\n\n"
-                f"{job.error_message or 'The build engine encountered an error while generating project files.'}\n\n"
-                "Please try again or request modifications to your requirements."
-            )
-        elif session.status == 'needs_attention':
-            response_text = (
-                "### Complete Project Codebase Ready (Verification Warnings Remain)\n\n"
-                f"{job.result_summary or 'All project files have been planned and generated, but some static verification checks need attention.'}\n\n"
-                "You can inspect each file in the workspace file tree on the right, view the architecture plan and verification checks, and download your turnkey project ZIP."
-            )
-        else:
-            response_text = (
-                "### Complete Project Codebase Ready\n\n"
-                f"{job.result_summary or 'All project files have been planned, generated, and verified.'}\n\n"
-                "You can inspect each file in the workspace file tree on the right, view the architecture plan and verification checks, and download your turnkey project ZIP."
-            )
+        response_text = _format_job_completion_message(job, session)
     return job, response_text
 
 
@@ -1314,18 +1307,14 @@ def get_job_events_api(request, job_id):
 def cancel_job_api(request, job_id):
     from django.utils import timezone
     from chat.models import Job
+    from generator.jobs import JobExecutionEngine
     if request.method == 'POST':
         job = get_object_or_404(Job, id=job_id, user=request.user)
-        job.cancel_requested = True
-        job.updated_at = timezone.now()
         if job.status == 'queued':
-            job.status = 'cancelled'
-            job.save(update_fields=['cancel_requested', 'status', 'updated_at'])
-            job.log_event('info', "Job cancelled while queued.")
-            if job.session.status == 'generating':
-                job.session.status = 'srs_ready'
-                job.session.save(update_fields=['status'])
+            JobExecutionEngine.mark_job_cancelled(job, "Job cancelled while queued.")
         else:
+            job.cancel_requested = True
+            job.updated_at = timezone.now()
             job.save(update_fields=['cancel_requested', 'updated_at'])
         return JsonResponse({'status': 'cancellation_requested', 'job_id': job.id})
     return JsonResponse({'status': 'error', 'message': 'Invalid method'}, status=400)
@@ -1334,6 +1323,7 @@ def cancel_job_api(request, job_id):
 def cancel_session_api(request, session_id):
     from django.core.cache import cache
     from django.utils import timezone
+    from generator.jobs import JobExecutionEngine
     session = _get_session(session_id, request.user)
     
     # Specific per-request cancellation (#2)
@@ -1352,15 +1342,15 @@ def cancel_session_api(request, session_id):
 
     active_jobs = session.jobs.filter(status__in=['queued', 'running'])
     for j in active_jobs:
-        j.cancel_requested = True
-        j.updated_at = timezone.now()
         if j.status == 'queued':
-            j.status = 'cancelled'
-            j.save(update_fields=['cancel_requested', 'status', 'updated_at'])
+            JobExecutionEngine.mark_job_cancelled(j, "Job cancelled while queued.")
         else:
+            j.cancel_requested = True
+            j.updated_at = timezone.now()
             j.save(update_fields=['cancel_requested', 'updated_at'])
-            
-    if session.status == 'generating':
+
+    session.refresh_from_db()
+    if session.status in ('generating', 'verifying', 'repairing'):
         session.status = 'srs_ready'
         session.save(update_fields=['status'])
         
