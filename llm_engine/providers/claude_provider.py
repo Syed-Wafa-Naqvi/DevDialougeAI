@@ -12,14 +12,11 @@ class ClaudeProvider(BaseLLMProvider):
     def is_available(self) -> bool:
         return bool(self.api_key and self.api_key.strip())
 
-    def generate_completion(self, prompt: str, system_prompt: str = None, temperature: float = 0.7) -> str:
+    def generate_completion(self, prompt: str, system_prompt: str = None, temperature: float = None) -> str:
         if not self.is_available():
             raise ValueError("Anthropic Claude API key is missing.")
 
-        # Map display name to Anthropic API model slug if needed
-        api_model = self.model
-        if api_model == "claude-sonnet-5-5":
-            api_model = os.environ.get('ANTHROPIC_MODEL') or os.environ.get('CLAUDE_MODEL') or "claude-3-5-sonnet-20241022"
+        api_model = os.environ.get('ANTHROPIC_MODEL', '').strip() or self.model
 
         url = "https://api.anthropic.com/v1/messages"
         headers = {
@@ -27,21 +24,21 @@ class ClaudeProvider(BaseLLMProvider):
             "x-api-key": self.api_key,
             "anthropic-version": "2023-06-01"
         }
-        
+
         payload = {
             "model": api_model,
-            "max_tokens": 4096,
-            "temperature": temperature,
+            "max_tokens": 16000,
             "messages": [{"role": "user", "content": prompt}]
         }
+        if temperature is not None:
+            payload["temperature"] = temperature
         if system_prompt:
             payload["system"] = system_prompt
 
         req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=240) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
-                return data['content'][0]['text'].strip()
         except urllib.error.HTTPError as e:
             try:
                 err_data = json.loads(e.read().decode('utf-8'))
@@ -51,3 +48,14 @@ class ClaudeProvider(BaseLLMProvider):
             raise RuntimeError(f"Claude API Error: {err_msg}")
         except Exception as e:
             raise RuntimeError(f"Claude API Error: {str(e)}")
+
+        if data.get('stop_reason') == 'max_tokens':
+            raise RuntimeError("Claude API response truncated (stop_reason='max_tokens').")
+
+        content_blocks = data.get('content') or []
+        text_parts = [
+            block.get('text', '')
+            for block in content_blocks
+            if isinstance(block, dict) and block.get('type') == 'text'
+        ]
+        return "".join(text_parts).strip()
