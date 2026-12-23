@@ -24,7 +24,7 @@ class PathSafetyManager:
         'xml', 'gradle', 'properties', 'env.example', 'gitignore', 'dockerfile', 'lock'
     }
 
-    ALLOWED_SPECIAL_FILES = {'dockerfile', 'gitignore', 'env.example', 'makefile', 'procfile', 'gemfile', 'license', 'cname'}
+    ALLOWED_SPECIAL_FILES = {'dockerfile', 'gitignore', 'gitkeep', 'env.example', 'makefile', 'procfile', 'gemfile', 'license', 'cname'}
 
     MAX_FILES_PER_PROJECT = 60
     MAX_FILE_SIZE_BYTES = 200 * 1024  # 200 KB

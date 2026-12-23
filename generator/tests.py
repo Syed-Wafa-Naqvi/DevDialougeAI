@@ -324,6 +324,78 @@ class Phase5JobsEngineTestCase(TestCase):
         self.assertEqual(executed.status, 'succeeded')
         self.assertEqual(executed.events.count(), 3)
 
+    def test_flutter_assets_gitkeep_allowed_while_other_dotfiles_blocked_and_zip_includes_gitkeep(self):
+        import io
+        import zipfile
+        from unittest.mock import patch
+        from generator.jobs import JobExecutionEngine
+        from exporter.archiver import ZipArchiver
+        from chat.models import ProjectPlan
+
+        # .env and .git/config must remain rejected
+        for blocked in ('.env', '.git/config', 'sub/.env', '.secret'):
+            with self.assertRaises(PathSafetyError, msg=f"Expected PathSafetyError for {blocked}"):
+                PathSafetyManager.validate_path(blocked)
+
+        # Create a Flutter plan whose pubspec.yaml lists '- assets/images/'
+        plan_data = {
+            "project_name": "flutter_asset_app",
+            "tech_stack": "Flutter",
+            "files": [
+                {"path": "pubspec.yaml", "role": "Manifest", "dependencies": [], "exports": []},
+                {"path": "lib/main.dart", "role": "Entrypoint", "dependencies": [], "exports": ["main"]},
+            ],
+        }
+        ProjectPlan.objects.create(
+            session=self.session,
+            plan_data=plan_data,
+            generation_order=['pubspec.yaml', 'lib/main.dart'],
+            status='approved',
+        )
+        self.session.status = 'plan_approved'
+        self.session.save()
+
+        pubspec_content = (
+            "name: flutter_asset_app\n"
+            "description: Test app\n"
+            "environment:\n"
+            "  sdk: '>=3.0.0 <4.0.0'\n"
+            "dependencies:\n"
+            "  flutter:\n"
+            "    sdk: flutter\n"
+            "flutter:\n"
+            "  uses-material-design: true\n"
+            "  assets:\n"
+            "    - assets/images/\n"
+        )
+        main_dart_content = (
+            "import 'package:flutter/material.dart';\n"
+            "void main() => runApp(const MaterialApp(home: Scaffold(body: Text('Hi'))));\n"
+        )
+
+        def fake_gen_file(module_name, **kwargs):
+            if module_name == 'pubspec.yaml':
+                return pubspec_content
+            return main_dart_content
+
+        with patch('generator.code_builder.CodeBuilder.generate_code_for_module', side_effect=fake_gen_file):
+            job = JobExecutionEngine.create_job(self.session, self.user, 'generate')
+            executed = JobExecutionEngine.run_job(job.id, provider_name='mock')
+
+        self.assertEqual(executed.status, 'succeeded', f"Job failed with: {executed.error_message}")
+        self.assertTrue(
+            ProjectFile.objects.filter(session=self.session, path='assets/images/.gitkeep').exists()
+        )
+
+        # Exported ZIP must contain assets/images/.gitkeep
+        zip_bytes = ZipArchiver.create_project_zip(self.session)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), 'r') as zf:
+            names = zf.namelist()
+            self.assertTrue(
+                any(n.endswith('assets/images/.gitkeep') for n in names),
+                f"Expected assets/images/.gitkeep in ZIP, got: {names}"
+            )
+
 
 class Phase6ContextAndRubricTestCase(TestCase):
     def setUp(self):
