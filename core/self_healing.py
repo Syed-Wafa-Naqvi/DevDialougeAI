@@ -82,6 +82,59 @@ class SelfHealingEngine:
         logger.info("[SELF-HEALING] [STATUS: %s] %s | %s", status.upper(), step, message)
 
     @classmethod
+    def get_sanitized_status(cls, is_staff: bool = False) -> Dict[str, Any]:
+        status_data = cls.get_status()
+        if is_staff:
+            return status_data
+
+        safe_messages = {
+            "idle": "All systems operational",
+            "diagnosing": "System maintenance in progress",
+            "repairing": "System maintenance in progress",
+            "verifying": "System maintenance in progress",
+            "reloading": "System maintenance in progress",
+            "restored": "Services restored",
+            "failed": "System maintenance could not complete",
+        }
+        cur_status = status_data.get("status", "idle")
+        safe_active = None
+        if isinstance(status_data.get("active_incident"), dict):
+            safe_active = {"id": status_data["active_incident"].get("id")}
+        safe_last = None
+        if isinstance(status_data.get("last_incident"), dict):
+            safe_last = {"id": status_data["last_incident"].get("id")}
+
+        return {
+            "status": cur_status,
+            "active_incident": safe_active,
+            "last_incident": safe_last,
+            "step": status_data.get("step", "idle"),
+            "message": safe_messages.get(cur_status, "System status available"),
+            "timestamp": status_data.get("timestamp"),
+            "attempts": status_data.get("attempts", 0),
+        }
+
+    @classmethod
+    def validate_target_file(cls, target_file: Any) -> Optional[str]:
+        """
+        Validates that target_file resolves to a .py file inside settings.BASE_DIR.
+        Returns the resolved absolute path string if valid, else None.
+        """
+        if not isinstance(target_file, str) or not target_file.strip():
+            return None
+        try:
+            base_dir = Path(settings.BASE_DIR).resolve()
+            raw_path = Path(target_file)
+            candidate = raw_path.resolve() if raw_path.is_absolute() else (base_dir / raw_path).resolve()
+            if candidate == base_dir or not candidate.is_relative_to(base_dir):
+                return None
+            if candidate.suffix != '.py':
+                return None
+            return str(candidate)
+        except Exception:
+            return None
+
+    @classmethod
     def extract_error_details(cls, exc: Exception, tb=None) -> Dict[str, Any]:
         """
         Parses the exception and traceback frames to locate the topmost
@@ -124,8 +177,16 @@ class SelfHealingEngine:
                     break
 
         if not offending_file:
-            offending_file = str(settings.BASE_DIR / 'chat' / 'views.py')
-            offending_line = 1
+            return {
+                "error_type": exc.__class__.__name__,
+                "error_message": str(exc),
+                "traceback": tb_text,
+                "offending_file": None,
+                "relative_file": None,
+                "offending_line": 0,
+                "func_name": "",
+                "code_context": "",
+            }
 
         rel_path = os.path.relpath(offending_file, base_dir)
 
@@ -164,7 +225,10 @@ class SelfHealingEngine:
                 active_jobs = Job.objects.filter(status='running').exists()
                 if active_jobs:
                     logger.info("[SELF-HEALING SAFETY] Active background generation job in progress. Waiting for completion...")
-                    time.sleep(0.5)
+                    remaining = timeout_seconds - (time.time() - start_wait)
+                    if remaining <= 0:
+                        return False
+                    time.sleep(min(0.5, remaining))
                     continue
             except Exception:
                 pass
@@ -176,11 +240,14 @@ class SelfHealingEngine:
                 if active_reqs <= 1:
                     return True
                 logger.info("[SELF-HEALING SAFETY] %d active requests in-flight. Waiting for quiet window...", active_reqs)
-                time.sleep(0.3)
+                remaining = timeout_seconds - (time.time() - start_wait)
+                if remaining <= 0:
+                    return False
+                time.sleep(min(0.3, remaining))
             except Exception:
                 return True
 
-        return True
+        return False
 
     @classmethod
     def trigger_healing(
@@ -190,18 +257,28 @@ class SelfHealingEngine:
         target_file: Optional[str] = None,
         offending_line: Optional[int] = None,
         run_async: bool = True
-    ) -> Dict[str, Any]:
+    ) -> Optional[Dict[str, Any]]:
         """
-        Entry point called when an unhandled exception or 500 error is caught.
+        Entry point called when an unhandled exception is caught.
         Records the incident in SQLite and dispatches the autonomous repair loop.
         """
+        if not getattr(settings, 'SELF_HEALING_ENABLED', False):
+            return None
+
         error_info = cls.extract_error_details(exc)
-        if target_file:
-            abs_target = str(settings.BASE_DIR / target_file) if not os.path.isabs(target_file) else target_file
-            error_info["offending_file"] = abs_target
-            error_info["relative_file"] = os.path.relpath(abs_target, settings.BASE_DIR)
+        if target_file is not None:
+            validated_target = cls.validate_target_file(target_file)
+            if not validated_target:
+                logger.warning("[SELF-HEALING] Rejected invalid target_file: %s", target_file)
+                return None
+            error_info["offending_file"] = validated_target
+            error_info["relative_file"] = os.path.relpath(validated_target, settings.BASE_DIR)
             if offending_line:
                 error_info["offending_line"] = offending_line
+
+        if not error_info.get("offending_file"):
+            logger.info("[SELF-HEALING] No project file found in traceback for %s; skipping healing.", error_info["error_type"])
+            return None
 
         req_path = getattr(request, 'path', '/') if request else "/"
 
@@ -282,7 +359,16 @@ class SelfHealingEngine:
         try:
             # 1. Safety Check
             cls.update_state("diagnosing", "safety_check", "Verifying active jobs and request quiet window...")
-            cls.is_safe_to_heal(timeout_seconds=4.0)
+            if not cls.is_safe_to_heal(timeout_seconds=4.0):
+                logger.warning("[SELF-HEALING] Safety gate timed out. Aborting healing pipeline.")
+                cls.update_state("failed", "safety_gate_timeout", "Aborted: active jobs or in-flight requests did not drain in time.")
+                if incident_obj:
+                    try:
+                        incident_obj.status = 'failed'
+                        incident_obj.save(update_fields=['status'])
+                    except Exception:
+                        pass
+                return False
 
             if not os.path.exists(target_file):
                 logger.error("[SELF-HEALING] Target file %s does not exist on disk.", target_file)
@@ -397,14 +483,16 @@ class SelfHealingEngine:
                 except Exception:
                     pass
 
-            # 4. Version Control: Git Commit & Push
-            cls.update_state("reloading", "git_version_control", "Committing verified patch and pushing to git remote...")
-            git_commit_hash, git_pushed = cls._commit_and_push_fix(
-                target_file=target_file,
-                relative_file=error_info["relative_file"],
-                error_type=error_info["error_type"],
-                attempt=cls._current_state.get("attempts", 1)
-            )
+            # 4. Version Control: Optional Local Git Commit (never pushes)
+            git_commit_hash, git_pushed = "", False
+            if getattr(settings, 'SELF_HEALING_AUTO_COMMIT', False):
+                cls.update_state("reloading", "git_version_control", "Committing verified patch locally...")
+                git_commit_hash, git_pushed = cls._commit_fix(
+                    target_file=target_file,
+                    relative_file=error_info["relative_file"],
+                    error_type=error_info["error_type"],
+                    attempt=cls._current_state.get("attempts", 1)
+                )
 
             if incident_obj:
                 try:
@@ -597,7 +685,7 @@ class SelfHealingEngine:
             return False, f"Test execution failed: {str(e)}"
 
     @classmethod
-    def _commit_and_push_fix(
+    def _commit_fix(
         cls,
         target_file: str,
         relative_file: str,
@@ -605,55 +693,33 @@ class SelfHealingEngine:
         attempt: int
     ) -> Tuple[str, bool]:
         """
-        Stages the fixed file, creates a git commit, and attempts a git push to origin.
+        Creates a local git commit containing ONLY the repaired file when
+        SELF_HEALING_AUTO_COMMIT is enabled. Never pushes to any remote.
         """
+        if not getattr(settings, 'SELF_HEALING_AUTO_COMMIT', False):
+            return "", False
+
         base_dir = str(settings.BASE_DIR)
         commit_hash = ""
-        pushed = False
 
         try:
-            # Git add
-            subprocess.run(['git', 'add', target_file], cwd=base_dir, capture_output=True, text=True, check=True)
-
-            # Git commit
             commit_msg = f"fix(self-healing): autonomously repaired {relative_file} for {error_type} [attempt {attempt}]"
             res = subprocess.run(
-                ['git', 'commit', '-m', commit_msg],
+                ['git', 'commit', '--only', '-m', commit_msg, '--', target_file],
                 cwd=base_dir,
                 capture_output=True,
                 text=True
             )
             if res.returncode == 0:
-                logger.info("[SELF-HEALING GIT] Successfully committed fix: %s", commit_msg)
-                # Extract commit hash
+                logger.info("[SELF-HEALING GIT] Successfully committed fix locally: %s", commit_msg)
                 hash_proc = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=base_dir, capture_output=True, text=True)
                 commit_hash = hash_proc.stdout.strip()
             else:
                 logger.info("[SELF-HEALING GIT COMMIT NOTE] %s", res.stdout or res.stderr)
-
-            # Git push (with 15s timeout)
-            try:
-                push_proc = subprocess.run(
-                    ['git', 'push', 'origin', 'HEAD'],
-                    cwd=base_dir,
-                    capture_output=True,
-                    text=True,
-                    timeout=15
-                )
-                if push_proc.returncode == 0:
-                    logger.info("[SELF-HEALING GIT PUSH] Successfully pushed verified fix to remote origin.")
-                    pushed = True
-                else:
-                    logger.info("[SELF-HEALING GIT PUSH NOTICE] Push exited with code %d: %s", push_proc.returncode, push_proc.stderr[:200])
-            except subprocess.TimeoutExpired:
-                logger.warning("[SELF-HEALING GIT PUSH] Git push timed out (remote network slow/offline).")
-            except Exception as push_err:
-                logger.warning("[SELF-HEALING GIT PUSH] Remote push skipped: %s", push_err)
-
         except Exception as e:
             logger.error("[SELF-HEALING GIT ERROR] %s", str(e))
 
-        return commit_hash, pushed
+        return commit_hash, False
 
     @classmethod
     def _trigger_server_reload(cls) -> None:
@@ -675,11 +741,19 @@ def render_self_healing_response(request, incident_data: Optional[Dict[str, Any]
     """
     Renders either a JSON error payload for API/SSE endpoints, or the styled
     self_healing.html maintenance screen for browser page requests.
+    Technical exception details (error message, file name, line number) are only
+    shown to authenticated staff/superuser accounts.
     """
     path = getattr(request, 'path', '/')
     headers = getattr(request, 'headers', {})
     accept = headers.get('accept', '') if hasattr(headers, 'get') else ''
-    
+    user = getattr(request, 'user', None)
+    is_staff = bool(
+        user
+        and getattr(user, 'is_authenticated', False)
+        and (getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False))
+    )
+
     is_api = (
         path.startswith('/api/') or
         'application/json' in accept or
@@ -687,23 +761,29 @@ def render_self_healing_response(request, incident_data: Optional[Dict[str, Any]
         'text/event-stream' in accept
     )
 
+    if is_staff:
+        safe_incident = incident_data or {}
+    else:
+        safe_incident = {"incident_id": incident_data.get("incident_id")} if incident_data and incident_data.get("incident_id") else {}
+
     if is_api:
         from django.http import JsonResponse
         return JsonResponse({
             "status": "self_healing",
             "healing": True,
             "message": "DevDialogue AI autonomous self-healing in progress. The internal system issue is being resolved.",
-            "incident": incident_data or {},
+            "incident": safe_incident,
         }, status=status_code)
 
     from django.shortcuts import render
     ctx = {
         "original_path": path,
+        "show_technical_details": is_staff,
         "incident_id": incident_data.get("incident_id") if incident_data else "",
-        "error_type": incident_data.get("error_type") if incident_data else "InternalServerError",
-        "error_message": incident_data.get("error_message") if incident_data else "An unexpected internal condition occurred.",
-        "offending_file": incident_data.get("offending_file") if incident_data else "Application Module",
-        "offending_line": incident_data.get("offending_line") if incident_data else 0,
+        "error_type": incident_data.get("error_type") if (is_staff and incident_data) else "",
+        "error_message": incident_data.get("error_message") if (is_staff and incident_data) else "",
+        "offending_file": incident_data.get("offending_file") if (is_staff and incident_data) else "",
+        "offending_line": incident_data.get("offending_line") if (is_staff and incident_data) else 0,
         "request_path": path,
     }
     return render(request, 'self_healing.html', ctx, status=status_code)

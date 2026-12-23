@@ -1,10 +1,10 @@
 import json
 import os
 from django.conf import settings
-from django.test import TestCase, Client
+from django.test import TestCase, Client, override_settings
 from django.urls import reverse
 from django.contrib.auth.models import User
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 from accounts.models import Profile
 from chat.models import Session, Message, GeneratedCode, ProjectFile, FileVersion
 from generator.jobs import JobConcurrencyError
@@ -1287,9 +1287,9 @@ class SelfHealingEngineTestCase(TestCase):
         session = Session.objects.create(user=self.user, status='active')
         Job.objects.create(session=session, user=self.user, job_type='generate', status='running', progress_total=10)
         
-        # When a job is running, is_safe_to_heal should detect it
+        # When a job is running, is_safe_to_heal should detect it and return False on timeout
         is_safe = SelfHealingEngine.is_safe_to_heal(timeout_seconds=0.2)
-        self.assertTrue(is_safe) # returns True after timeout fallback
+        self.assertFalse(is_safe)
 
     def test_self_healing_status_api(self):
         response = self.client.get('/api/self-healing/status/')
@@ -1304,6 +1304,7 @@ class SelfHealingEngineTestCase(TestCase):
         data = response.json()
         self.assertIn('healing_active', data)
 
+    @override_settings(SELF_HEALING_ENABLED=True)
     @patch('core.self_healing.SelfHealingEngine._run_healing_pipeline')
     def test_self_healing_trigger_api(self, mock_pipeline):
         response = self.client.post(
@@ -1331,6 +1332,7 @@ class SelfHealingEngineTestCase(TestCase):
         self.assertEqual(incident.status, 'investigating')
         self.assertIn("ZeroDivisionError in chat/views.py:42", str(incident))
 
+    @override_settings(SELF_HEALING_ENABLED=True)
     @patch('core.self_healing.SelfHealingEngine._run_healing_pipeline')
     def test_self_healing_middleware_intercepts_unhandled_exception(self, mock_pipeline):
         from core.middleware import SelfHealingMiddleware
@@ -1354,6 +1356,227 @@ class SelfHealingEngineTestCase(TestCase):
         resp_html = middleware(html_req)
         self.assertEqual(resp_html.status_code, 503)
         self.assertIn('Autonomous Self-Healing Active', resp_html.content.decode('utf-8'))
+
+    def test_self_healing_disabled_by_default(self):
+        from django.conf import settings
+        from django.test import RequestFactory
+        from core.self_healing import SelfHealingEngine
+        from core.middleware import SelfHealingMiddleware
+        from core.views import custom_500_view
+        from chat.models import SelfHealingIncident
+
+        self.assertFalse(getattr(settings, 'SELF_HEALING_ENABLED', True))
+        self.assertFalse(getattr(settings, 'SELF_HEALING_AUTO_COMMIT', True))
+
+        with patch.object(SelfHealingEngine, '_run_healing_pipeline') as mock_pipeline:
+            result = SelfHealingEngine.trigger_healing(RuntimeError("boom"), run_async=False)
+            self.assertIsNone(result)
+            mock_pipeline.assert_not_called()
+            self.assertEqual(SelfHealingIncident.objects.count(), 0)
+
+            def crashing_view(request):
+                raise RuntimeError("unhandled crash")
+
+            mw = SelfHealingMiddleware(crashing_view)
+            req = RequestFactory().get('/chat/1/')
+            with self.assertRaises(RuntimeError):
+                mw(req)
+            mock_pipeline.assert_not_called()
+
+            resp_500 = custom_500_view(req)
+            self.assertEqual(resp_500.status_code, 500)
+            self.assertNotIn('Autonomous Self-Healing Active', resp_500.content.decode('utf-8'))
+            mock_pipeline.assert_not_called()
+
+    @override_settings(SELF_HEALING_ENABLED=True, DEBUG=False)
+    @patch('accounts.views.send_mail', side_effect=Exception("SMTP connection refused"))
+    @patch('core.self_healing.SelfHealingEngine.trigger_healing')
+    def test_smtp_failure_on_resend_otp_does_not_trigger_healing(self, mock_trigger, mock_send_mail):
+        from accounts.models import Profile
+        profile, _ = Profile.objects.get_or_create(user=self.user)
+        profile.is_verified = False
+        profile.save()
+
+        resp = self.client.post('/verify-otp/resend/')
+        self.assertEqual(resp.status_code, 500)
+        self.assertIn('Error sending email', resp.json().get('error', ''))
+        mock_trigger.assert_not_called()
+
+    @override_settings(SELF_HEALING_ENABLED=True)
+    @patch('core.self_healing.SelfHealingEngine._run_healing_pipeline')
+    def test_extract_error_details_no_project_file_does_not_heal(self, mock_pipeline):
+        from core.self_healing import SelfHealingEngine
+        exc = RuntimeError("error with no traceback")
+        details = SelfHealingEngine.extract_error_details(exc)
+        self.assertIsNone(details['offending_file'])
+        self.assertIsNone(details['relative_file'])
+
+        res = SelfHealingEngine.trigger_healing(exc, run_async=False)
+        self.assertIsNone(res)
+        mock_pipeline.assert_not_called()
+
+    @override_settings(SELF_HEALING_ENABLED=True)
+    @patch('core.self_healing.SelfHealingEngine._generate_ai_fix')
+    def test_safety_gate_timeout_returns_false_and_aborts_pipeline(self, mock_ai):
+        from core.self_healing import SelfHealingEngine
+        from chat.models import Session, Job
+        session = Session.objects.create(user=self.user, status='active')
+        Job.objects.create(session=session, user=self.user, job_type='generate', status='running', progress_total=10)
+
+        self.assertFalse(SelfHealingEngine.is_safe_to_heal(timeout_seconds=0.1))
+
+        with patch.object(SelfHealingEngine, 'is_safe_to_heal', return_value=False):
+            error_info = {
+                "error_type": "RuntimeError",
+                "error_message": "boom",
+                "traceback": "",
+                "offending_file": str(settings.BASE_DIR / "core" / "views.py"),
+                "relative_file": "core/views.py",
+                "offending_line": 1,
+                "func_name": "test",
+                "code_context": "",
+            }
+            ok = SelfHealingEngine._run_healing_pipeline(error_info, None, "/")
+            self.assertFalse(ok)
+            mock_ai.assert_not_called()
+
+    @override_settings(SELF_HEALING_ENABLED=True, DEBUG=True)
+    def test_trigger_api_requires_staff_even_when_debug_true_and_enforces_csrf(self):
+        from django.test import Client
+        # Anonymous user must get 403 even when DEBUG=True
+        anon_client = Client()
+        resp = anon_client.post(
+            '/api/self-healing/trigger/',
+            data=json.dumps({'error': 'hack', 'file': 'core/views.py'}),
+            content_type='application/json'
+        )
+        self.assertEqual(resp.status_code, 403)
+
+        # Non-staff user must get 403 even when DEBUG=True
+        regular = User.objects.create_user(username='regular_u', password='password123', is_staff=False)
+        reg_client = Client()
+        reg_client.login(username='regular_u', password='password123')
+        resp_reg = reg_client.post(
+            '/api/self-healing/trigger/',
+            data=json.dumps({'error': 'hack', 'file': 'core/views.py'}),
+            content_type='application/json'
+        )
+        self.assertEqual(resp_reg.status_code, 403)
+
+        # CSRF enforcement: staff POST without CSRF token must be rejected with 403
+        csrf_client = Client(enforce_csrf_checks=True)
+        csrf_client.login(username='admin_heal', password='password123')
+        resp_csrf = csrf_client.post(
+            '/api/self-healing/trigger/',
+            data=json.dumps({'error': 'test', 'file': 'core/views.py'}),
+            content_type='application/json'
+        )
+        self.assertEqual(resp_csrf.status_code, 403)
+
+    @override_settings(SELF_HEALING_ENABLED=True, DEBUG=True)
+    @patch('core.self_healing.SelfHealingEngine._run_healing_pipeline')
+    def test_trigger_api_rejects_paths_outside_project_and_non_py(self, mock_pipeline):
+        for bad_path in ['/etc/hostname', '../outside.py', 'README.md', '/tmp/evil.py']:
+            resp = self.client.post(
+                '/api/self-healing/trigger/',
+                data=json.dumps({'error': 'test', 'file': bad_path}),
+                content_type='application/json'
+            )
+            self.assertEqual(resp.status_code, 400, f"Expected 400 for {bad_path}, got {resp.status_code}")
+        mock_pipeline.assert_not_called()
+
+    @override_settings(SELF_HEALING_ENABLED=True)
+    def test_non_staff_cannot_see_exception_details_file_or_line(self):
+        from django.test import Client, RequestFactory
+        from django.contrib.auth.models import AnonymousUser
+        from core.self_healing import SelfHealingEngine, render_self_healing_response
+
+        secret_msg = "SECRET_DB_PASSWORD_LEAK_123"
+        incident_data = {
+            "incident_id": 99,
+            "error_type": "DatabaseError",
+            "error_message": secret_msg,
+            "offending_file": "chat/secret_views.py",
+            "offending_line": 4242,
+            "request_path": "/chat/1/",
+        }
+
+        factory = RequestFactory()
+        # Anonymous HTML request
+        html_req = factory.get('/chat/1/', HTTP_ACCEPT='text/html')
+        html_req.user = AnonymousUser()
+        resp_html = render_self_healing_response(html_req, incident_data=incident_data, status_code=503)
+        body_html = resp_html.content.decode('utf-8')
+        self.assertNotIn(secret_msg, body_html)
+        self.assertNotIn("chat/secret_views.py", body_html)
+        self.assertNotIn("4242", body_html)
+
+        # Anonymous API request
+        api_req = factory.get('/api/chat/1/messages/', HTTP_ACCEPT='application/json')
+        api_req.user = AnonymousUser()
+        resp_api = render_self_healing_response(api_req, incident_data=incident_data, status_code=503)
+        body_api = resp_api.content.decode('utf-8')
+        self.assertNotIn(secret_msg, body_api)
+        self.assertNotIn("chat/secret_views.py", body_api)
+        self.assertNotIn("4242", body_api)
+
+        # Status & health API for non-staff must also hide details
+        SelfHealingEngine.update_state(
+            status="diagnosing",
+            step="fault_isolation",
+            message=f"Intercepted DatabaseError in chat/secret_views.py: {secret_msg}",
+            active_incident={
+                "id": 99,
+                "error_type": "DatabaseError",
+                "error_message": secret_msg,
+                "file": "chat/secret_views.py",
+                "line": 4242,
+                "path": "/chat/1/",
+            }
+        )
+        anon_client = Client()
+        for url in ['/api/self-healing/status/', '/api/self-healing/health/']:
+            r = anon_client.get(url)
+            text = r.content.decode('utf-8')
+            self.assertNotIn(secret_msg, text)
+            self.assertNotIn("chat/secret_views.py", text)
+            self.assertNotIn("4242", text)
+
+    @override_settings(SELF_HEALING_AUTO_COMMIT=False)
+    @patch('core.self_healing.subprocess.run')
+    def test_no_git_commit_or_push_when_auto_commit_false(self, mock_run):
+        from core.self_healing import SelfHealingEngine
+        commit_hash, pushed = SelfHealingEngine._commit_fix(
+            target_file=str(settings.BASE_DIR / 'core' / 'views.py'),
+            relative_file='core/views.py',
+            error_type='RuntimeError',
+            attempt=1,
+        )
+        self.assertEqual(commit_hash, '')
+        self.assertFalse(pushed)
+        mock_run.assert_not_called()
+
+    @override_settings(SELF_HEALING_AUTO_COMMIT=True)
+    @patch('core.self_healing.subprocess.run')
+    def test_auto_commit_commits_only_target_file_and_never_pushes(self, mock_run):
+        from core.self_healing import SelfHealingEngine
+        mock_run.return_value = MagicMock(returncode=0, stdout='abc1234\n', stderr='')
+        target = str(settings.BASE_DIR / 'core' / 'views.py')
+        commit_hash, pushed = SelfHealingEngine._commit_fix(
+            target_file=target,
+            relative_file='core/views.py',
+            error_type='RuntimeError',
+            attempt=1,
+        )
+        self.assertEqual(commit_hash, 'abc1234')
+        self.assertFalse(pushed)
+        called_cmds = [call.args[0] for call in mock_run.call_args_list]
+        for cmd in called_cmds:
+            self.assertNotIn('push', cmd, f"git push must never be called: {cmd}")
+        commit_cmds = [c for c in called_cmds if len(c) >= 2 and c[0] == 'git' and c[1] == 'commit']
+        self.assertEqual(len(commit_cmds), 1)
+        self.assertIn('--only', commit_cmds[0])
+        self.assertIn(target, commit_cmds[0])
 
 
 

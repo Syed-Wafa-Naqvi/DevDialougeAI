@@ -456,6 +456,7 @@
             </a>
         </div>
 
+        {% if show_technical_details %}
         <details>
             <summary>Diagnostic Details (Incident Reference)</summary>
             <div class="tech-box" id="tech-details-box">Incident: {{ incident_id|default:"Pending" }}
@@ -463,6 +464,7 @@ Error: {{ error_type|default:"InternalException" }}: {{ error_message|default:"U
 Target Module: {{ offending_file|default:"Application Server" }}{% if offending_line %}:{{ offending_line }}{% endif %}
 Request Path: {{ request_path|default:"/" }}</div>
         </details>
+        {% endif %}
 
         <div class="notice-footer">
             DevDialogue AI Autonomous Reliability Monitor &bull; Auto-refreshing in real time

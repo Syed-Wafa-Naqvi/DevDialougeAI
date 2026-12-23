@@ -237,6 +237,10 @@ DAILY_USER_TOKEN_LIMIT = int(os.environ.get('DAILY_USER_TOKEN_LIMIT', 5000000))
 MAX_CONCURRENT_JOBS_PER_USER = int(os.environ.get('MAX_CONCURRENT_JOBS_PER_USER', 2))
 FIELD_ENCRYPTION_KEY = os.environ.get('FIELD_ENCRYPTION_KEY', None)
 
+# Self-Healing Engine Settings (disabled by default for safety)
+SELF_HEALING_ENABLED = os.environ.get('SELF_HEALING_ENABLED', 'False').lower() in ('true', '1', 't')
+SELF_HEALING_AUTO_COMMIT = os.environ.get('SELF_HEALING_AUTO_COMMIT', 'False').lower() in ('true', '1', 't')
+
 if not DEBUG:
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True

@@ -150,6 +150,10 @@ class SelfHealingMiddleware:
             cls._active_requests = max(0, cls._active_requests - 1)
 
     def __call__(self, request):
+        from django.conf import settings
+        if not getattr(settings, 'SELF_HEALING_ENABLED', False):
+            return self.get_response(request)
+
         path = getattr(request, 'path', '/')
         if any(path.startswith(prefix) for prefix in self.SKIP_PREFIXES):
             return self.get_response(request)
@@ -166,28 +170,24 @@ class SelfHealingMiddleware:
 
         self._increment()
         try:
-            response = self.get_response(request)
-            if getattr(response, 'status_code', 200) in (500, 502, 504):
-                # Intercept unhandled 500 server crashes from view
-                exc = Exception(f"HTTP {response.status_code} encountered on {path}")
-                incident_data = SelfHealingEngine.trigger_healing(
-                    exc,
-                    request=request,
-                    run_async=True
-                )
-                return render_self_healing_response(request, incident_data=incident_data, status_code=500)
-            return response
+            return self.get_response(request)
         except Exception as exc:
             from django.http import Http404
             from django.core.exceptions import PermissionDenied
             if isinstance(exc, (Http404, PermissionDenied)):
                 raise
             incident_data = SelfHealingEngine.trigger_healing(exc, request=request, run_async=True)
+            if incident_data is None:
+                raise
             return render_self_healing_response(request, incident_data=incident_data, status_code=503)
         finally:
             self._decrement()
 
     def process_exception(self, request, exception):
+        from django.conf import settings
+        if not getattr(settings, 'SELF_HEALING_ENABLED', False):
+            return None
+
         from django.http import Http404
         from django.core.exceptions import PermissionDenied
         if isinstance(exception, (Http404, PermissionDenied)):
@@ -195,6 +195,8 @@ class SelfHealingMiddleware:
 
         from core.self_healing import SelfHealingEngine, render_self_healing_response
         incident_data = SelfHealingEngine.trigger_healing(exception, request=request, run_async=True)
+        if incident_data is None:
+            return None
         return render_self_healing_response(request, incident_data=incident_data, status_code=503)
 
 
