@@ -65,7 +65,8 @@ class AccountsTestCase(TestCase):
         otp = profile.generate_otp()
         self.assertEqual(len(otp), 6)
         self.assertTrue(otp.isdigit())
-        self.assertEqual(profile.otp_failed_attempts, 0)
+        # generate_otp must NOT reset failed attempts while no lockout has expired
+        self.assertEqual(profile.otp_failed_attempts, 4)
 
     def test_cache_based_rate_limiting_persists_across_cleared_cookies(self):
         from django.core.cache import cache
@@ -246,5 +247,115 @@ class AccountsTestCase(TestCase):
         self.assertEqual(get_res.status_code, 200)
         self.assertContains(get_res, 'Pro Developer')
         self.assertContains(get_res, '5,000,000 Tokens')
+
+    def test_locked_account_stays_locked_after_forgot_password(self):
+        from django.utils import timezone
+        from django.core.cache import cache
+        cache.clear()
+
+        user = User.objects.create_user(username='locked_u', email='locked@example.com', password='Password123!')
+        profile = user.profile
+        profile.generate_otp()
+
+        # 5 wrong OTPs lock the account
+        for _ in range(5):
+            ok, _ = profile.verify_otp_with_reason('000000')
+            self.assertFalse(ok)
+        profile.refresh_from_db()
+        self.assertIsNotNone(profile.otp_lockout_until)
+        self.assertGreater(profile.otp_lockout_until, timezone.now())
+
+        # Clear resend cooldown so forgot-password could even reach generate_otp if unguarded
+        profile.otp_last_resent_at = None
+        profile.save(update_fields=['otp_last_resent_at'])
+
+        resp = self.client.post('/forgot-password/', {'email': 'locked@example.com'})
+        self.assertEqual(resp.status_code, 302)
+
+        profile.refresh_from_db()
+        self.assertIsNotNone(profile.otp_lockout_until)
+        self.assertGreater(profile.otp_lockout_until, timezone.now())
+        self.assertGreaterEqual(profile.otp_failed_attempts, 5)
+
+        # Verification must still be blocked while locked
+        ok, reason = profile.verify_otp_with_reason(profile.otp)
+        self.assertFalse(ok)
+        self.assertIn('Too many failed verification attempts', reason)
+
+        # Once lockout expires, generate_otp / verify_otp resets it
+        profile.otp_lockout_until = timezone.now() - timezone.timedelta(minutes=1)
+        profile.save(update_fields=['otp_lockout_until'])
+        new_otp = profile.generate_otp()
+        self.assertEqual(profile.otp_failed_attempts, 0)
+        self.assertIsNone(profile.otp_lockout_until)
+        ok_after, _ = profile.verify_otp_with_reason(new_otp)
+        self.assertTrue(ok_after)
+
+    def test_repeated_forgot_password_and_unverified_login_do_not_send_repeated_emails(self):
+        from unittest.mock import patch
+        from django.core.cache import cache
+        cache.clear()
+
+        user = User.objects.create_user(username='cooldown_u', email='cooldown@example.com', password='Password123!')
+        user.is_active = False
+        user.save()
+        user.profile.is_verified = False
+        user.profile.save()
+
+        # 1. Repeated /forgot-password/ calls send only 1 email and keep generic message
+        with patch('accounts.views.send_mail') as mock_mail:
+            r1 = self.client.post('/forgot-password/', {'email': 'cooldown@example.com'}, follow=True)
+            r2 = self.client.post('/forgot-password/', {'email': 'cooldown@example.com'}, follow=True)
+            self.assertEqual(mock_mail.call_count, 1)
+            self.assertContains(r1, "If an account exists with this email address")
+            self.assertContains(r2, "If an account exists with this email address")
+
+        # 2. Repeated unverified /login/ calls within cooldown send only 1 email
+        user.profile.otp_last_resent_at = None
+        user.profile.save(update_fields=['otp_last_resent_at'])
+        with patch('accounts.views.send_mail') as mock_mail:
+            self.client.post('/login/', {'username': 'cooldown_u', 'password': 'Password123!'})
+            self.client.post('/login/', {'username': 'cooldown_u', 'password': 'Password123!'})
+            self.assertEqual(mock_mail.call_count, 1)
+
+    def test_otp_expiry_matches_setting_email_text_and_frontend_timer(self):
+        from unittest.mock import patch
+        from django.test import override_settings
+        from django.utils import timezone
+
+        with override_settings(OTP_EXPIRY_MINUTES=7):
+            with patch('accounts.views.send_mail') as mock_mail:
+                resp = self.client.post('/signup/', {
+                    'username': 'expiry_u',
+                    'email': 'expiry@example.com',
+                    'password': 'Password123!',
+                    'confirm_password': 'Password123!',
+                    'plan': 'basic',
+                })
+                self.assertEqual(resp.status_code, 302)
+                self.assertEqual(mock_mail.call_count, 1)
+                email_body = mock_mail.call_args.args[1]
+                self.assertIn('7 minutes', email_body)
+
+            # Verify frontend timer on verify_otp matches OTP_EXPIRY_MINUTES (07:00 / 420s)
+            page = self.client.get('/verify-otp/')
+            self.assertEqual(page.status_code, 200)
+            self.assertContains(page, '07:00')
+            self.assertContains(page, '420')
+
+            # Verify model check enforces OTP_EXPIRY_MINUTES=7
+            user = User.objects.get(username='expiry_u')
+            profile = user.profile
+            otp = profile.otp
+            profile.otp_created_at = timezone.now() - timezone.timedelta(minutes=6)
+            profile.save(update_fields=['otp_created_at'])
+            ok_6m, _ = profile.verify_otp_with_reason(otp)
+            self.assertTrue(ok_6m)
+
+            profile.otp_created_at = timezone.now() - timezone.timedelta(minutes=8)
+            profile.save(update_fields=['otp_created_at'])
+            ok_8m, reason_8m = profile.verify_otp_with_reason(otp)
+            self.assertFalse(ok_8m)
+            self.assertIn('expired', reason_8m.lower())
 
 

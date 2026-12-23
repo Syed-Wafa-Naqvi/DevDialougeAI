@@ -70,12 +70,13 @@ def signup_view(request):
                 
                 request.session['pre_verified_user_id'] = user.id
                 
+                expiry_mins = getattr(settings, 'OTP_EXPIRY_MINUTES', 5)
                 subject = "DevDialogue AI - Verify Your Account"
                 message = (
                     f"Hello {user.username},\n\n"
                     f"Welcome to DevDialogue AI!\n\n"
                     f"Your 6-digit email verification code (OTP) is: {otp}\n\n"
-                    f"This code is valid for 2 minutes.\n\n"
+                    f"This code is valid for {expiry_mins} minutes.\n\n"
                     f"Best regards,\nThe DevDialogue AI Team"
                 )
                 try:
@@ -143,7 +144,13 @@ def verify_otp_view(request):
     else:
         form = OTPVerificationForm()
         
-    return render(request, 'verify_otp.html', {'form': form, 'email': user.email})
+    expiry_mins = getattr(settings, 'OTP_EXPIRY_MINUTES', 5)
+    return render(request, 'verify_otp.html', {
+        'form': form,
+        'email': user.email,
+        'otp_expiry_minutes': expiry_mins,
+        'otp_expiry_seconds': expiry_mins * 60,
+    })
 
 
 def resend_otp_view(request):
@@ -176,8 +183,14 @@ def resend_otp_view(request):
         print(f"[DevDialogue AI] Resent OTP for {user.username} ({user.email}): {otp}")
         print(f"==========================================\n")
     
+    expiry_mins = getattr(settings, 'OTP_EXPIRY_MINUTES', 5)
     subject = "DevDialogue AI - Reset Your Password" if is_reset else "DevDialogue AI - Verify Your Account"
-    message = f"Hello {user.username},\n\nYour new verification code (OTP) is: {otp}\n\nBest regards,\nThe DevDialogue AI Team"
+    message = (
+        f"Hello {user.username},\n\n"
+        f"Your new verification code (OTP) is: {otp}\n\n"
+        f"This code is valid for {expiry_mins} minutes.\n\n"
+        f"Best regards,\nThe DevDialogue AI Team"
+    )
         
     try:
         send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [user.email], fail_silently=False)
@@ -213,28 +226,33 @@ def login_view(request):
             profile = getattr(existing_user, 'profile', None)
             if profile and not profile.is_verified:
                 reset_rate_limit(rl_key)
-                otp = profile.generate_otp()
-                if settings.DEBUG:
-                    print(f"\n==========================================")
-                    print(f"[DevDialogue AI] Verification OTP for unverified login {existing_user.username} ({existing_user.email}): {otp}")
-                    print(f"==========================================\n")
                 request.session['pre_verified_user_id'] = existing_user.id
-
-                subject = "DevDialogue AI - Verify Your Account"
-                message = (
-                    f"Hello {existing_user.username},\n\n"
-                    f"Your email is not verified yet. Your 6-digit verification code (OTP) is: {otp}\n\n"
-                    f"This code is valid for 2 minutes.\n\n"
-                    f"Best regards,\nThe DevDialogue AI Team"
-                )
-                try:
-                    send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [existing_user.email], fail_silently=False)
-                    messages.warning(request, "Your email is not verified. A new verification OTP has been sent to your email.")
-                except Exception:
+                can_resend, reason = profile.can_resend_otp()
+                if can_resend:
+                    otp = profile.generate_otp()
                     if settings.DEBUG:
-                        messages.warning(request, f"Your email is not verified. Dev OTP is: {otp}")
-                    else:
-                        messages.warning(request, "Your email is not verified. Please verify your OTP.")
+                        print(f"\n==========================================")
+                        print(f"[DevDialogue AI] Verification OTP for unverified login {existing_user.username} ({existing_user.email}): {otp}")
+                        print(f"==========================================\n")
+
+                    expiry_mins = getattr(settings, 'OTP_EXPIRY_MINUTES', 5)
+                    subject = "DevDialogue AI - Verify Your Account"
+                    message = (
+                        f"Hello {existing_user.username},\n\n"
+                        f"Your email is not verified yet. Your 6-digit verification code (OTP) is: {otp}\n\n"
+                        f"This code is valid for {expiry_mins} minutes.\n\n"
+                        f"Best regards,\nThe DevDialogue AI Team"
+                    )
+                    try:
+                        send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [existing_user.email], fail_silently=False)
+                        messages.warning(request, "Your email is not verified. A new verification OTP has been sent to your email.")
+                    except Exception:
+                        if settings.DEBUG:
+                            messages.warning(request, f"Your email is not verified. Dev OTP is: {otp}")
+                        else:
+                            messages.warning(request, "Your email is not verified. Please verify your OTP.")
+                else:
+                    messages.warning(request, f"Your email is not verified. {reason}")
                 return redirect('verify_otp')
 
         user = authenticate(username=username, password=password)
@@ -277,20 +295,27 @@ def forgot_password_view(request):
                 profile = getattr(user, 'profile', None)
                 if not profile:
                     profile = Profile.objects.create(user=user)
-                otp = profile.generate_otp()
-                if settings.DEBUG:
-                    print(f"\n==========================================")
-                    print(f"[DevDialogue AI] Reset Password OTP for {user.username} ({user.email}): {otp}")
-                    print(f"==========================================\n")
-                
                 request.session['reset_password_user_id'] = user.id
-                subject = "DevDialogue AI - Reset Your Password"
-                message = f"Hello {user.username},\n\nYour OTP to reset password is: {otp}\n\nBest regards,\nThe DevDialogue AI Team"
-                
-                try:
-                    send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [email], fail_silently=False)
-                except Exception:
-                    pass
+                can_resend, _ = profile.can_resend_otp()
+                if can_resend:
+                    otp = profile.generate_otp()
+                    if settings.DEBUG:
+                        print(f"\n==========================================")
+                        print(f"[DevDialogue AI] Reset Password OTP for {user.username} ({user.email}): {otp}")
+                        print(f"==========================================\n")
+
+                    expiry_mins = getattr(settings, 'OTP_EXPIRY_MINUTES', 5)
+                    subject = "DevDialogue AI - Reset Your Password"
+                    message = (
+                        f"Hello {user.username},\n\n"
+                        f"Your OTP to reset password is: {otp}\n\n"
+                        f"This code is valid for {expiry_mins} minutes.\n\n"
+                        f"Best regards,\nThe DevDialogue AI Team"
+                    )
+                    try:
+                        send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [email], fail_silently=False)
+                    except Exception:
+                        pass
             else:
                 request.session['reset_password_user_id'] = None
 
@@ -345,7 +370,13 @@ def reset_password_view(request):
     else:
         form = ResetPasswordForm()
 
-    return render(request, 'reset_password.html', {'form': form, 'email': email})
+    expiry_mins = getattr(settings, 'OTP_EXPIRY_MINUTES', 5)
+    return render(request, 'reset_password.html', {
+        'form': form,
+        'email': email,
+        'otp_expiry_minutes': expiry_mins,
+        'otp_expiry_seconds': expiry_mins * 60,
+    })
 
 
 def get_user_usage_stats(user):

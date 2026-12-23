@@ -99,11 +99,14 @@ class Profile(models.Model):
         return mask_api_key(self.get_deepseek_key())
 
     def generate_otp(self):
+        now = timezone.now()
+        # Never clear an active lockout or reset failed attempts; only reset after lockout expires
+        if self.otp_lockout_until and now >= self.otp_lockout_until:
+            self.otp_failed_attempts = 0
+            self.otp_lockout_until = None
         self.otp = f"{secrets.randbelow(900000) + 100000}"
-        self.otp_created_at = timezone.now()
-        self.otp_last_resent_at = timezone.now()
-        self.otp_failed_attempts = 0
-        self.otp_lockout_until = None
+        self.otp_created_at = now
+        self.otp_last_resent_at = now
         self.save()
         return self.otp
 
@@ -121,14 +124,19 @@ class Profile(models.Model):
 
     def verify_otp_with_reason(self, user_otp: str) -> tuple[bool, str]:
         now = timezone.now()
-        if self.otp_lockout_until and now < self.otp_lockout_until:
-            remaining_mins = int((self.otp_lockout_until - now).total_seconds() // 60) + 1
-            return False, f"Too many failed verification attempts. Try again in {remaining_mins} minutes."
+        if self.otp_lockout_until:
+            if now < self.otp_lockout_until:
+                remaining_mins = int((self.otp_lockout_until - now).total_seconds() // 60) + 1
+                return False, f"Too many failed verification attempts. Try again in {remaining_mins} minutes."
+            self.otp_failed_attempts = 0
+            self.otp_lockout_until = None
+            self.save(update_fields=['otp_failed_attempts', 'otp_lockout_until'])
 
         if not self.otp or not self.otp_created_at:
             return False, "Invalid or expired OTP. Please try again."
 
-        expiry_time = self.otp_created_at + timezone.timedelta(minutes=5)
+        expiry_minutes = getattr(settings, 'OTP_EXPIRY_MINUTES', 5)
+        expiry_time = self.otp_created_at + timezone.timedelta(minutes=expiry_minutes)
         if now > expiry_time:
             return False, "OTP code has expired. Please request a new code."
 

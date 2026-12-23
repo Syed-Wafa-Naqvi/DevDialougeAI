@@ -41,7 +41,7 @@
                 </button>
 
                 <div style="text-align: center; font-size: 14px; color: var(--ink-2);">
-                    <p id="countdown-text">Code expires in: <strong id="otp-timer" style="color: var(--brand); font-family: var(--font-mono); font-size: 15px;">02:00</strong></p>
+                    <p id="countdown-text">Code expires in: <strong id="otp-timer" style="color: var(--brand); font-family: var(--font-mono); font-size: 15px;">{{ otp_expiry_minutes|default:5|stringformat:"02d" }}:00</strong></p>
                     <div id="resend-container" style="display: none;">
                         <p>Didn't receive the code? <a href="#" id="btn-resend-otp" onclick="resendOTP(event)" style="color: var(--brand); font-weight: 600; text-decoration: underline;">Resend OTP</a></p>
                     </div>
@@ -67,7 +67,7 @@
 
 {% block extra_js %}
 <script>
-    let timerDuration = 120;
+    let timerDuration = {{ otp_expiry_seconds|default:300 }};
     let intervalId = null;
 
     function startTimer() {
