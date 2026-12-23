@@ -1298,6 +1298,80 @@ class HarmonizerAndRepairTestCase(TestCase):
         self.assertTrue(files['run.sh'].startswith("#!/usr/bin/env bash\nset -e\n"))
 
 
+class CodeBuilderExtractionTestCase(TestCase):
+    def test_readme_with_inner_bash_block_is_not_corrupted(self):
+        from unittest.mock import patch
+        from generator.code_builder import CodeBuilder
+
+        readme = "# My Project\n\nInstall dependencies:\n\n```bash\nnpm i\n```\n\nRun tests.\n"
+        with patch('llm_engine.router.LLMRouter.generate', return_value=readme):
+            result = CodeBuilder.generate_code_for_module('README.md', 'A Node project')
+        self.assertIn('# My Project', result)
+        self.assertIn('```bash\nnpm i\n```', result)
+        self.assertNotEqual(result.strip(), 'npm i')
+
+    def test_readme_wrapped_in_outer_markdown_fence_unwraps_only_outer_fence(self):
+        from unittest.mock import patch
+        from generator.code_builder import CodeBuilder
+
+        wrapped = "```markdown\n# My Project\n\n```bash\nnpm i\n```\n```"
+        with patch('llm_engine.router.LLMRouter.generate', return_value=wrapped):
+            result = CodeBuilder.generate_code_for_module('README.md', 'A Node project')
+        self.assertTrue(result.startswith('# My Project'))
+        self.assertIn('```bash\nnpm i\n```', result)
+
+    def test_python_file_with_usage_example_keeps_only_python_block(self):
+        from unittest.mock import patch
+        from generator.code_builder import CodeBuilder
+
+        llm_output = (
+            "Here is the module:\n\n"
+            "```python\nx = 1\n```\n\n"
+            "Run it with:\n\n"
+            "```bash\npython a.py\n```\n"
+        )
+        with patch('llm_engine.router.LLMRouter.generate', return_value=llm_output):
+            result = CodeBuilder.generate_code_for_module('a.py', 'Simple script')
+        self.assertEqual(result, 'x = 1')
+        self.assertNotIn('python a.py', result)
+
+    def test_normal_single_fenced_block(self):
+        from unittest.mock import patch
+        from generator.code_builder import CodeBuilder
+
+        llm_output = "```python\ndef greet():\n    return 'hi'\n```"
+        with patch('llm_engine.router.LLMRouter.generate', return_value=llm_output):
+            result = CodeBuilder.generate_code_for_module('app/greet.py', 'Greeting helper')
+        self.assertEqual(result, "def greet():\n    return 'hi'")
+
+    def test_code_with_no_fences_returned_unchanged(self):
+        from unittest.mock import patch
+        from generator.code_builder import CodeBuilder
+
+        raw = "def add(a, b):\n    return a + b\n"
+        with patch('llm_engine.router.LLMRouter.generate', return_value=raw):
+            result = CodeBuilder.generate_code_for_module('math_utils.py', 'Math utils')
+        self.assertEqual(result, raw)
+
+    def test_non_matching_language_blocks_picks_longest(self):
+        from unittest.mock import patch
+        from generator.code_builder import CodeBuilder
+
+        llm_output = "```\nshort\n```\n\n```\nline1 = 1\nline2 = 2\nline3 = 3\n```"
+        with patch('llm_engine.router.LLMRouter.generate', return_value=llm_output):
+            result = CodeBuilder.generate_code_for_module('data.txt', 'Data file')
+        self.assertEqual(result, "line1 = 1\nline2 = 2\nline3 = 3")
+
+    def test_empty_result_raises_error(self):
+        from unittest.mock import patch
+        from generator.code_builder import CodeBuilder
+
+        for empty_resp in ("", "   \n  ", "```python\n\n```"):
+            with patch('llm_engine.router.LLMRouter.generate', return_value=empty_resp):
+                with self.assertRaises(ValueError):
+                    CodeBuilder.generate_code_for_module('app.py', 'App')
+
+
 
 
 

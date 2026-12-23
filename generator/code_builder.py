@@ -92,6 +92,112 @@ class CodeBuilder:
                 sigs[path] = "\n".join(sig_lines[:25]) if sig_lines else content[:400]
         return sigs
 
+    _EXT_TO_LANGS = {
+        'py': {'py', 'python', 'python3'},
+        'pyi': {'py', 'python', 'python3'},
+        'js': {'js', 'javascript', 'node'},
+        'mjs': {'js', 'javascript'},
+        'cjs': {'js', 'javascript'},
+        'jsx': {'jsx', 'javascript', 'js'},
+        'ts': {'ts', 'typescript'},
+        'tsx': {'tsx', 'typescript', 'ts'},
+        'dart': {'dart', 'flutter'},
+        'html': {'html', 'htm'},
+        'htm': {'html', 'htm'},
+        'css': {'css'},
+        'scss': {'scss', 'sass', 'css'},
+        'sass': {'sass', 'scss', 'css'},
+        'json': {'json', 'jsonc'},
+        'yaml': {'yaml', 'yml'},
+        'yml': {'yaml', 'yml'},
+        'sql': {'sql', 'sqlite', 'postgres', 'postgresql', 'mysql'},
+        'sh': {'sh', 'bash', 'shell', 'zsh'},
+        'bash': {'bash', 'sh', 'shell'},
+        'bat': {'bat', 'batch', 'cmd'},
+        'ps1': {'ps1', 'powershell'},
+        'go': {'go', 'golang'},
+        'rs': {'rs', 'rust'},
+        'java': {'java'},
+        'kt': {'kt', 'kotlin'},
+        'kts': {'kts', 'kotlin'},
+        'swift': {'swift'},
+        'rb': {'rb', 'ruby'},
+        'php': {'php'},
+        'c': {'c'},
+        'cpp': {'cpp', 'c++', 'cc', 'cxx'},
+        'h': {'c', 'h', 'cpp'},
+        'hpp': {'cpp', 'hpp', 'c++'},
+        'cs': {'cs', 'csharp', 'c#'},
+        'xml': {'xml'},
+        'toml': {'toml'},
+        'ini': {'ini', 'cfg'},
+        'cfg': {'cfg', 'ini'},
+        'gradle': {'gradle', 'groovy'},
+        'dockerfile': {'dockerfile', 'docker'},
+    }
+
+    @classmethod
+    def _extract_code_from_response(cls, raw_code: str, module_name: str) -> str:
+        """
+        Extracts clean file content from an LLM response:
+        - For .md files: never extract inner code blocks; only strip a fence wrapping the entire response.
+        - For other files: if fenced blocks exist, select only one block (prefer language matching
+          the file extension, otherwise the longest block).
+        - If there are no fences, return the text unchanged.
+        - If the resulting content is empty, raise ValueError.
+        """
+        if raw_code is None or not raw_code.strip():
+            raise ValueError(f"Generated code for '{module_name}' is empty.")
+
+        # No fences at all -> return unchanged
+        if "```" not in raw_code:
+            return raw_code
+
+        # Markdown files: never extract inner blocks; only remove an outer fence wrapping the whole response
+        if module_name.lower().endswith('.md'):
+            stripped = raw_code.strip()
+            lines = stripped.splitlines()
+            if len(lines) >= 2:
+                open_match = re.match(r'^(`{3,})([a-zA-Z0-9_+-]*)\s*$', lines[0].strip())
+                if open_match and lines[-1].strip() == open_match.group(1):
+                    fence = open_match.group(1)
+                    lang = open_match.group(2).lower()
+                    if lang in ('md', 'markdown', ''):
+                        inner_lines = lines[1:-1]
+                        if len(fence) > 3 or lang in ('md', 'markdown') or sum(1 for ln in inner_lines if ln.strip().startswith('```')) % 2 == 0:
+                            unwrapped = "\n".join(inner_lines).strip()
+                            if not unwrapped:
+                                raise ValueError(f"Generated code for '{module_name}' is empty.")
+                            return unwrapped
+            return raw_code
+
+        # Non-markdown files: extract fenced blocks and pick only ONE
+        blocks = [
+            (m.group(1).lower().strip(), m.group(2).strip())
+            for m in re.finditer(r'```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)```', raw_code, re.DOTALL)
+        ]
+
+        non_empty_blocks = [(lang, body) for lang, body in blocks if body]
+        if non_empty_blocks:
+            basename = module_name.rsplit('/', 1)[-1].lower()
+            ext = basename.rsplit('.', 1)[-1] if '.' in basename else basename
+            expected_langs = cls._EXT_TO_LANGS.get(ext, {ext})
+
+            matching = [(lang, body) for lang, body in non_empty_blocks if lang in expected_langs]
+            chosen = max(matching, key=lambda b: len(b[1]))[1] if matching else max(non_empty_blocks, key=lambda b: len(b[1]))[1]
+            return chosen
+
+        # Fences were present, but no complete non-empty block was found
+        stripped_lines = raw_code.strip().splitlines()
+        if stripped_lines and stripped_lines[0].strip().startswith("```"):
+            stripped_lines = stripped_lines[1:]
+        if stripped_lines and stripped_lines[-1].strip().startswith("```"):
+            stripped_lines = stripped_lines[:-1]
+        fallback = "\n".join(stripped_lines).strip()
+        if not fallback:
+            raise ValueError(f"Generated code for '{module_name}' is empty.")
+        return fallback
+
     @classmethod
     def generate_code_for_module(
         cls, 
@@ -123,26 +229,4 @@ class CodeBuilder:
             prompt += f"\n\nModifications requested by user: {modifications}"
             
         code = LLMRouter.generate(prompt=prompt, provider_name=provider_name, purpose='codegen', session=session, user=user)
-        
-        # Clean up code blocks if LLM returned markdown triple backticks
-        if "```" in code:
-            lines = code.splitlines()
-            code_lines = []
-            in_code = False
-            for line in lines:
-                if line.strip().startswith("```"):
-                    in_code = not in_code
-                    continue
-                if in_code:
-                    code_lines.append(line)
-            if code_lines:
-                code = "\n".join(code_lines).strip()
-            else:
-                # Fences might have been just prefix/suffix
-                if lines[0].startswith("```"):
-                    lines = lines[1:]
-                if lines and lines[-1].startswith("```"):
-                    lines = lines[:-1]
-                code = "\n".join(lines).strip()
-            
-        return code
+        return cls._extract_code_from_response(code, module_name)
