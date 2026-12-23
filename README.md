@@ -96,6 +96,37 @@ For production deployments:
    gunicorn config.wsgi:application --bind 0.0.0.0:8000
    ```
 
+4. **Reverse Proxy (Nginx + HTTPS / AWS Load Balancer)**:
+   Set the following environment variables in production behind a TLS-terminating proxy:
+   ```env
+   DEBUG=False
+   ALLOWED_HOSTS=yourdomain.com
+   TRUST_PROXY_HEADERS=True
+   CSRF_TRUSTED_ORIGINS=https://yourdomain.com
+   SECURE_SSL_REDIRECT=True
+   MAX_UPLOAD_SIZE_BYTES=10485760
+   ```
+   Configure Nginx to forward `X-Forwarded-Proto` and serve **only** public profile pictures from `/media/profile_pics/` (never expose `/media/` directly; private chat attachments are served through Django's owner-checked `/api/attachments/<id>/` endpoint):
+   ```nginx
+   server {
+       listen 443 ssl;
+       server_name yourdomain.com;
+       client_max_body_size 12m;
+
+       location /media/profile_pics/ {
+           alias /path/to/DevDialougeAI/media/profile_pics/;
+       }
+
+       location / {
+           proxy_pass http://127.0.0.1:8000;
+           proxy_set_header Host $host;
+           proxy_set_header X-Real-IP $remote_addr;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+       }
+   }
+   ```
+
 
 ---
 

@@ -834,6 +834,8 @@ def send_message_api(request, session_id):
     else:
         run_async = not getattr(settings, 'IS_TESTING', False)
         
+    max_upload_bytes = getattr(settings, 'MAX_UPLOAD_SIZE_BYTES', 10 * 1024 * 1024)
+
     file_bytes = None
     file_name = None
     content_type = ''
@@ -841,7 +843,11 @@ def send_message_api(request, session_id):
     # Handle multipart file upload if present
     uploaded_file = request.FILES.get('file') or request.FILES.get('attachment')
     if uploaded_file:
+        if getattr(uploaded_file, 'size', 0) > max_upload_bytes:
+            return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
         file_bytes = uploaded_file.read()
+        if len(file_bytes) > max_upload_bytes:
+            return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
         file_name = uploaded_file.name
         content_type = getattr(uploaded_file, 'content_type', '')
 
@@ -851,6 +857,7 @@ def send_message_api(request, session_id):
     req_id = None
     edit_message_id = None
 
+    from django.core.exceptions import RequestDataTooBig
     try:
         data = json.loads(request.body)
         user_content = data.get('message', '').strip()
@@ -860,12 +867,19 @@ def send_message_api(request, session_id):
         edit_message_id = data.get('edit_message_id', None)
         if not file_bytes and data.get('file_base64'):
             import base64
+            raw_b64 = data['file_base64']
+            if isinstance(raw_b64, str) and len(raw_b64) > (max_upload_bytes * 4 // 3) + 64:
+                return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
             try:
-                file_bytes = base64.b64decode(data['file_base64'])
+                file_bytes = base64.b64decode(raw_b64)
+                if len(file_bytes) > max_upload_bytes:
+                    return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
                 file_name = data.get('file_name', 'attachment.bin')
                 content_type = data.get('content_type', '')
             except Exception:
                 pass
+    except RequestDataTooBig:
+        return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
     except Exception:
         user_content = request.POST.get('message', '').strip()
         provider_name = request.POST.get('provider', None)
@@ -1076,7 +1090,7 @@ def send_message_api(request, session_id):
             'file_name': attachment_obj.file_name,
             'file_type': attachment_obj.file_type,
             'file_size': attachment_obj.file_size,
-            'file_url': attachment_obj.file.url if attachment_obj.file else None
+            'file_url': f"/api/attachments/{attachment_obj.id}/" if attachment_obj.file else None
         } if attachment_obj else None
     })
 
@@ -1092,6 +1106,8 @@ def stream_chat_api(request, session_id):
 
     session = _get_session(session_id, request.user, select_related=['user'])
 
+    max_upload_bytes = getattr(settings, 'MAX_UPLOAD_SIZE_BYTES', 10 * 1024 * 1024)
+
     file_bytes = None
     file_name = None
     content_type = ''
@@ -1099,7 +1115,11 @@ def stream_chat_api(request, session_id):
     # Handle multipart file upload if present
     uploaded_file = request.FILES.get('file') or request.FILES.get('attachment')
     if uploaded_file:
+        if getattr(uploaded_file, 'size', 0) > max_upload_bytes:
+            return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
         file_bytes = uploaded_file.read()
+        if len(file_bytes) > max_upload_bytes:
+            return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
         file_name = uploaded_file.name
         content_type = getattr(uploaded_file, 'content_type', '')
 
@@ -1109,6 +1129,7 @@ def stream_chat_api(request, session_id):
     req_id = None
     edit_message_id = None
 
+    from django.core.exceptions import RequestDataTooBig
     try:
         data = json.loads(request.body)
         user_content = data.get('message', '').strip()
@@ -1118,12 +1139,19 @@ def stream_chat_api(request, session_id):
         edit_message_id = data.get('edit_message_id', None)
         if not file_bytes and data.get('file_base64'):
             import base64
+            raw_b64 = data['file_base64']
+            if isinstance(raw_b64, str) and len(raw_b64) > (max_upload_bytes * 4 // 3) + 64:
+                return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
             try:
-                file_bytes = base64.b64decode(data['file_base64'])
+                file_bytes = base64.b64decode(raw_b64)
+                if len(file_bytes) > max_upload_bytes:
+                    return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
                 file_name = data.get('file_name', 'attachment.bin')
                 content_type = data.get('content_type', '')
             except Exception:
                 pass
+    except RequestDataTooBig:
+        return JsonResponse({'error': 'Uploaded file exceeds the 10 MB maximum size limit.'}, status=413)
     except Exception:
         user_content = request.POST.get('message', '').strip()
         provider_name = request.POST.get('provider', None)
@@ -1216,6 +1244,25 @@ def rename_session_api(request, session_id):
         return JsonResponse({'status': 'success', 'title': session.title})
         
     return JsonResponse({'status': 'error', 'message': 'Invalid method'}, status=400)
+
+@verification_required
+def serve_attachment_view(request, attachment_id):
+    """
+    Serves private chat attachments only to the authenticated owner of the session.
+    """
+    import mimetypes
+    from django.http import FileResponse, Http404
+    from chat.models import MessageAttachment
+
+    attachment = get_object_or_404(MessageAttachment, id=attachment_id, session__user=request.user)
+    if not attachment.file or not attachment.file.storage.exists(attachment.file.name):
+        raise Http404("Attachment file not found.")
+
+    content_type, _ = mimetypes.guess_type(attachment.file_name)
+    response = FileResponse(attachment.file.open('rb'), content_type=content_type or 'application/octet-stream')
+    response['Content-Disposition'] = f'inline; filename="{attachment.file_name}"'
+    return response
+
 
 @verification_required
 def get_code_file_api(request, code_id):

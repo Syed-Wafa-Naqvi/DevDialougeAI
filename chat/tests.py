@@ -1290,6 +1290,87 @@ class ChatTestCase(TestCase):
         from django.core.cache import cache
         self.assertTrue(cache.get(f"cancel_req_{req_id}"))
 
+    def test_proxy_ssl_header_and_csrf_trusted_origins_config(self):
+        # Verify CSRF_TRUSTED_ORIGINS exists as a list in settings
+        self.assertTrue(hasattr(settings, 'CSRF_TRUSTED_ORIGINS'))
+        self.assertIsInstance(settings.CSRF_TRUSTED_ORIGINS, list)
+
+        # With SECURE_SSL_REDIRECT=True and SECURE_PROXY_SSL_HEADER set,
+        # requests with X-Forwarded-Proto: https must NOT redirect
+        with override_settings(
+            SECURE_SSL_REDIRECT=True,
+            SECURE_PROXY_SSL_HEADER=('HTTP_X_FORWARDED_PROTO', 'https'),
+        ):
+            resp_https = self.client.get('/features/', HTTP_X_FORWARDED_PROTO='https')
+            self.assertEqual(resp_https.status_code, 200)
+
+            resp_http = self.client.get('/features/')
+            self.assertEqual(resp_http.status_code, 301)
+
+    def test_private_attachment_requires_owner_and_blocks_other_users(self):
+        from django.core.files.base import ContentFile
+        from chat.models import MessageAttachment
+
+        sess = Session.objects.create(user=self.user, mode='mode1', status='active')
+        att = MessageAttachment.objects.create(
+            session=sess,
+            file_name='secret_spec.txt',
+            file_type='text',
+            file_size=12,
+        )
+        att.file.save('secret_spec.txt', ContentFile(b'secret specs'), save=True)
+        url = f'/api/attachments/{att.id}/'
+
+        try:
+            # 1. Owner can download
+            owner_resp = self.client.get(url)
+            self.assertEqual(owner_resp.status_code, 200)
+            self.assertEqual(b''.join(owner_resp.streaming_content), b'secret specs')
+
+            # 2. Another verified user cannot open owner's attachment
+            other_user = User.objects.create_user(username='other_att_u', email='other_att@example.com', password='Password123!')
+            other_user.profile.is_verified = True
+            other_user.profile.save()
+            other_client = Client()
+            other_client.force_login(other_user)
+            other_resp = other_client.get(url)
+            self.assertIn(other_resp.status_code, (403, 404))
+
+            # 3. Anonymous user is redirected to login
+            anon_client = Client()
+            anon_resp = anon_client.get(url)
+            self.assertEqual(anon_resp.status_code, 302)
+        finally:
+            if att.file:
+                att.file.delete(save=False)
+
+    def test_oversized_uploads_rejected_on_send_and_stream_including_base64(self):
+        import base64
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        sess = Session.objects.create(user=self.user, mode='mode1', status='active')
+        oversized_bytes = b'A' * (10 * 1024 * 1024 + 64)
+        oversized_b64 = base64.b64encode(oversized_bytes).decode('ascii')
+
+        for endpoint in (f'/api/chat/{sess.id}/send/', f'/api/chat/{sess.id}/stream/'):
+            # Multipart upload > 10 MB
+            big_file = SimpleUploadedFile('huge.txt', oversized_bytes, content_type='text/plain')
+            resp_mp = self.client.post(endpoint, {'message': 'analyze', 'file': big_file})
+            self.assertEqual(resp_mp.status_code, 413, f"Expected 413 for multipart on {endpoint}, got {resp_mp.status_code}")
+
+            # Base64 JSON upload > 10 MB
+            resp_b64 = self.client.post(
+                endpoint,
+                data=json.dumps({
+                    'message': 'analyze',
+                    'file_base64': oversized_b64,
+                    'file_name': 'huge.txt',
+                    'content_type': 'text/plain',
+                }),
+                content_type='application/json',
+            )
+            self.assertEqual(resp_b64.status_code, 413, f"Expected 413 for base64 on {endpoint}, got {resp_b64.status_code}")
+
 
 class SelfHealingEngineTestCase(TestCase):
     """Unit and integration test suite for DevDialogue AI Autonomous Self-Healing Engine."""

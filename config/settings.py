@@ -209,22 +209,16 @@ LLM_PURPOSE_ROUTING = {
     'summary': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o-mini'), ('free', 'llama-3.3-70b')],
 }
 
-TRUST_PROXY_HEADERS = os.environ.get('TRUST_PROXY_HEADERS', 'False') == 'True'
+TRUST_PROXY_HEADERS = os.environ.get('TRUST_PROXY_HEADERS', 'False').lower() in ('true', '1', 't')
+if TRUST_PROXY_HEADERS:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+raw_csrf_trusted_origins = os.environ.get('CSRF_TRUSTED_ORIGINS', '')
+CSRF_TRUSTED_ORIGINS = [o.strip() for o in raw_csrf_trusted_origins.split(',') if o.strip()]
 
 DEFAULT_AI_PROVIDER = os.environ.get('DEFAULT_AI_PROVIDER', 'auto')
 DEFAULT_CHAT_MODEL = os.environ.get('DEFAULT_CHAT_MODEL', 'gemini-2.5-flash-lite')
 COMPLETENESS_THRESHOLD = int(os.environ.get('COMPLETENESS_THRESHOLD', 70))
-FIELD_ENCRYPTION_KEY = os.environ.get('FIELD_ENCRYPTION_KEY', None)
-
-if not DEBUG:
-    SECURE_SSL_REDIRECT = os.environ.get('SECURE_SSL_REDIRECT', 'True') == 'True'
-    SESSION_COOKIE_SECURE = True
-    CSRF_COOKIE_SECURE = True
-    SECURE_HSTS_SECONDS = int(os.environ.get('SECURE_HSTS_SECONDS', 31536000))
-    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
-    SECURE_HSTS_PRELOAD = True
-    SECURE_CONTENT_TYPE_NOSNIFF = True
-    X_FRAME_OPTIONS = 'DENY'
 
 # Phase 7 — Lite Runtime Checks Settings
 RUNTIME_CHECKS_ENABLED = os.environ.get('RUNTIME_CHECKS_ENABLED', 'False') == 'True'
@@ -237,17 +231,24 @@ DAILY_USER_TOKEN_LIMIT = int(os.environ.get('DAILY_USER_TOKEN_LIMIT', 5000000))
 MAX_CONCURRENT_JOBS_PER_USER = int(os.environ.get('MAX_CONCURRENT_JOBS_PER_USER', 2))
 FIELD_ENCRYPTION_KEY = os.environ.get('FIELD_ENCRYPTION_KEY', None)
 OTP_EXPIRY_MINUTES = int(os.environ.get('OTP_EXPIRY_MINUTES', 5))
+MAX_UPLOAD_SIZE_BYTES = int(os.environ.get('MAX_UPLOAD_SIZE_BYTES', 10 * 1024 * 1024))
+DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.environ.get('DATA_UPLOAD_MAX_MEMORY_SIZE', 15 * 1024 * 1024))
 
 # Self-Healing Engine Settings (disabled by default for safety)
 SELF_HEALING_ENABLED = os.environ.get('SELF_HEALING_ENABLED', 'False').lower() in ('true', '1', 't')
 SELF_HEALING_AUTO_COMMIT = os.environ.get('SELF_HEALING_AUTO_COMMIT', 'False').lower() in ('true', '1', 't')
 
 if not DEBUG:
+    SECURE_SSL_REDIRECT = os.environ.get('SECURE_SSL_REDIRECT', 'True') == 'True'
     SESSION_COOKIE_SECURE = True
-    CSRF_COOKIE_SECURE = True
     SESSION_COOKIE_HTTPONLY = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = int(os.environ.get('SECURE_HSTS_SECONDS', 31536000))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
     SECURE_BROWSER_XSS_FILTER = True
     SECURE_CONTENT_TYPE_NOSNIFF = True
+    X_FRAME_OPTIONS = 'DENY'
 
 # Terminal & Real-Time Logging Configuration
 LOGGING = {

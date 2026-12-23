@@ -718,7 +718,7 @@
                                                         </span>
                                                         <span class="attachment-pill-name" style="font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px;">
                                                             {% if att.file %}
-                                                                <a href="{{ att.file.url }}" target="_blank" download="{{ att.file_name }}" style="color: inherit; text-decoration: underline dotted;">{{ att.file_name }}</a>
+                                                                <a href="{% url 'serve_attachment' attachment_id=att.id %}" target="_blank" download="{{ att.file_name }}" style="color: inherit; text-decoration: underline dotted;">{{ att.file_name }}</a>
                                                             {% else %}
                                                                 {{ att.file_name }}
                                                             {% endif %}
@@ -727,8 +727,8 @@
                                                     </div>
                                                     {% if att.file_type == 'image' and att.file %}
                                                         <div class="chat-image-preview-bubble" style="margin-top: 4px;">
-                                                            <a href="{{ att.file.url }}" target="_blank">
-                                                                <img src="{{ att.file.url }}" alt="{{ att.file_name }}" style="max-width: 260px; max-height: 200px; border-radius: 8px; border: 1px solid var(--border); object-fit: cover;">
+                                                            <a href="{% url 'serve_attachment' attachment_id=att.id %}" target="_blank">
+                                                                <img src="{% url 'serve_attachment' attachment_id=att.id %}" alt="{{ att.file_name }}" style="max-width: 260px; max-height: 200px; border-radius: 8px; border: 1px solid var(--border); object-fit: cover;">
                                                             </a>
                                                         </div>
                                                     {% endif %}
