@@ -1790,6 +1790,45 @@ class ChatTestCase(TestCase):
         self.assertTrue(any(e.get('type') == 'error' for e in events), f"Expected error event, got: {events}")
         self.assertEqual(events[-1].get('type'), 'done')
 
+    def test_issue_16_stream_and_delete_message_return_real_completeness_score(self):
+        """Regression test (#16): stream done event and delete-message endpoint must use evaluate_rubric and return the real score (60)."""
+        def fake_llm_generate(prompt, system_prompt=None, provider_name=None, purpose='chat', user=None, session=None):
+            if purpose == 'completeness':
+                return '60'
+            return 'What database do you prefer?'
+
+        # 1. Stream endpoint done event must report completeness_score == 60 (not hardcoded fallback 30)
+        sess_stream = Session.objects.create(user=self.user, mode='mode1', status='active')
+        with patch('llm_engine.router.LLMRouter.generate', side_effect=fake_llm_generate):
+            resp = self.client.post(
+                f'/api/chat/{sess_stream.id}/stream/',
+                data=json.dumps({'message': 'I want a small inventory tracker', 'provider': 'mock'}),
+                content_type='application/json',
+            )
+            self.assertEqual(resp.status_code, 200)
+            raw_stream = b"".join(resp.streaming_content).decode('utf-8')
+
+        events = [
+            json.loads(line[len('data: '):])
+            for line in raw_stream.splitlines()
+            if line.startswith('data: ')
+        ]
+        done_events = [e for e in events if e.get('type') == 'done']
+        self.assertTrue(done_events)
+        self.assertEqual(done_events[-1].get('completeness_score'), 60)
+
+        # 2. Delete-message endpoint must recalculate completeness_score == 60 (not fallback 0)
+        sess_del = Session.objects.create(user=self.user, mode='mode1', status='interviewing')
+        Message.objects.create(session=sess_del, role='user', content='Build a Django inventory app')
+        Message.objects.create(session=sess_del, role='assistant', content='What roles are needed?')
+        u2 = Message.objects.create(session=sess_del, role='user', content='Admin and staff')
+        Message.objects.create(session=sess_del, role='assistant', content='Got it.')
+
+        with patch('llm_engine.router.LLMRouter.generate', side_effect=fake_llm_generate):
+            del_resp = self.client.post(f'/api/chat/{sess_del.id}/message/{u2.id}/delete/')
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertEqual(del_resp.json().get('completeness_score'), 60)
+
 
 class SelfHealingEngineTestCase(TestCase):
     """Unit and integration test suite for DevDialogue AI Autonomous Self-Healing Engine."""

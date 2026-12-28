@@ -1736,8 +1736,14 @@ def delete_message_api(request, session_id, message_id):
         comp_score = 0
     else:
         try:
-            comp_score = CompletenessEngine.compute_completeness_score(remaining_messages)
-        except Exception:
+            rubric_res = CompletenessEngine.evaluate_rubric(
+                remaining_messages,
+                session=session,
+                user=request.user,
+            )
+            comp_score = rubric_res.get('score', 0)
+        except Exception as comp_err:
+            logger.warning("[DELETE MESSAGE] Failed to evaluate completeness rubric: %s", comp_err)
             comp_score = 0
 
     logger.info("[DELETE MESSAGE] Session #%s | Deleted Message #%s (%s) | Cascade deleted %d assistant replies (%s) | Remaining messages: %d",

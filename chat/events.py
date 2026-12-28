@@ -840,9 +840,16 @@ def _stream_agent_response_inner(
     else:
         try:
             fresh_history = list(session.messages.values('role', 'content'))
-            comp_score = CompletenessEngine.compute_completeness_score(fresh_history, provider_name=provider_name)
-            rubric_cats = CompletenessEngine.get_rubric_coverage(fresh_history, provider_name=provider_name)
-        except Exception:
+            rubric_res = CompletenessEngine.evaluate_rubric(
+                fresh_history,
+                provider_name=provider_name,
+                session=session,
+                user=user,
+            )
+            comp_score = rubric_res.get('score', 0)
+            rubric_cats = rubric_res.get('categories', {})
+        except Exception as comp_err:
+            logger.warning("[STREAM COMPLETENESS] Failed to evaluate completeness rubric: %s", comp_err)
             comp_score = 30
             rubric_cats = {}
 
