@@ -722,7 +722,7 @@ class SelfHealingEngine:
                 if push_branch != base_branch:
                     date_str = timezone.now().strftime('%Y%m%d')
                     inc_id = incident_obj.id if (incident_obj and getattr(incident_obj, 'id', None)) else int(time.time())
-                    target_push_branch = f"{push_branch}/{date_str}-{inc_id}"
+                    target_push_branch = f"{push_branch}-{date_str}-{inc_id}"
                 else:
                     target_push_branch = push_branch
                 cls.update_state("reloading", "git_version_control", f"Committing and pushing verified patch to origin/{target_push_branch}...")
@@ -1149,6 +1149,20 @@ class SelfHealingEngine:
         return cls._run_full_tests(worktree_dir or str(settings.BASE_DIR))
 
     @classmethod
+    def _is_non_fast_forward_push_error(cls, output: str) -> bool:
+        """Returns True only when git push failed because origin moved ahead (non-fast-forward / fetch first)."""
+        lower = (output or "").lower()
+        return any(
+            marker in lower
+            for marker in (
+                'non-fast-forward',
+                'fetch first',
+                'contains work that you do',
+                'tip of your current branch is behind',
+            )
+        )
+
+    @classmethod
     def _commit_and_push_in_worktree(
         cls,
         worktree_dir: str,
@@ -1187,10 +1201,19 @@ class SelfHealingEngine:
             logger.info("[SELF-HEALING GIT] Pushed %s to origin/%s.", commit_hash[:7], push_branch)
             return commit_hash, True
 
+        push_err_output = (push_res.stderr or push_res.stdout or "").strip()
+        if not cls._is_non_fast_forward_push_error(push_err_output):
+            logger.error(
+                "[SELF-HEALING GIT] Push to origin/%s failed (not a non-fast-forward rejection; skipping retry): %s",
+                push_branch,
+                push_err_output[:300],
+            )
+            return commit_hash, False
+
         logger.warning(
-            "[SELF-HEALING GIT] Initial push to origin/%s rejected (%s). Fetching, rebasing, retesting, and retrying once...",
+            "[SELF-HEALING GIT] Initial push to origin/%s rejected because origin moved (%s). Fetching, rebasing, retesting, and retrying once...",
             push_branch,
-            (push_res.stderr or push_res.stdout).strip()[:300],
+            push_err_output[:300],
         )
 
         # Retry once: fetch -> rebase -> rerun full tests -> push (never --force)

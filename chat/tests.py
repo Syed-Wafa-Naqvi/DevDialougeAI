@@ -2864,9 +2864,9 @@ class SelfHealingEngineTestCase(TestCase):
             # main on origin must NOT be changed
             self.assertEqual(git(['rev-parse', 'refs/heads/main'], origin_dir), old_origin_main)
 
-            # New branch self-healing/<YYYYMMDD>-<id> must exist on origin with the repair commit
+            # New branch self-healing-<YYYYMMDD>-<id> must exist on origin with the repair commit
             date_str = timezone.now().strftime('%Y%m%d')
-            expected_branch = f"self-healing/{date_str}-{incident.id}"
+            expected_branch = f"self-healing-{date_str}-{incident.id}"
             pushed_sha = git(['rev-parse', f'refs/heads/{expected_branch}'], origin_dir)
             self.assertEqual(pushed_sha, incident.git_commit_hash)
             changed_files = git(['show', '--name-only', '--pretty=', pushed_sha], origin_dir).splitlines()
@@ -2875,6 +2875,86 @@ class SelfHealingEngineTestCase(TestCase):
             # Live file updated directly
             self.assertEqual((live_dir / 'sample_app' / 'views.py').read_text(encoding='utf-8'), fixed_code)
             self.assertEqual(git(['rev-parse', 'HEAD'], live_dir), old_origin_main)
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def test_issue_23_push_succeeds_when_self_healing_branch_exists_and_non_ff_only_retry(self):
+        """Regression test (#23): push succeeds to self-healing-<date>-<id> even when branch 'self-healing' already exists on origin, and non-origin-moved push errors do not rerun tests."""
+        import shutil
+        from django.utils import timezone
+        from chat.models import SelfHealingIncident
+        from core.self_healing import SelfHealingEngine
+
+        tmp_root, origin_dir, live_dir, git = self._create_temp_bare_and_live_repos()
+        try:
+            old_origin_main = git(['rev-parse', 'refs/heads/main'], origin_dir)
+            # Create a branch named exactly "self-healing" on origin
+            git(['branch', 'self-healing', 'main'], origin_dir)
+            self.assertEqual(git(['rev-parse', 'refs/heads/self-healing'], origin_dir), old_origin_main)
+
+            target = str(live_dir / 'sample_app' / 'views.py')
+            fixed_code = "def compute(x):\n    # FIXED_OK\n    return x\n"
+
+            incident = SelfHealingIncident.objects.create(
+                error_type='ZeroDivisionError',
+                error_message='division by zero',
+                offending_file='sample_app/views.py',
+                offending_line=3,
+                status='investigating',
+            )
+            error_info = {
+                'error_type': 'ZeroDivisionError',
+                'error_message': 'division by zero',
+                'traceback': '',
+                'offending_file': target,
+                'relative_file': 'sample_app/views.py',
+                'offending_line': 3,
+                'func_name': 'compute',
+                'code_context': '',
+            }
+
+            with override_settings(
+                BASE_DIR=live_dir,
+                SELF_HEALING_ENABLED=True,
+                SELF_HEALING_AUTO_PUSH=True,
+                SELF_HEALING_BASE_BRANCH='main',
+                SELF_HEALING_PUSH_BRANCH='self-healing',
+                SELF_HEALING_TEST_TIMEOUT=60,
+            ), patch.object(SelfHealingEngine, '_generate_ai_fix', return_value=fixed_code), \
+               patch.object(SelfHealingEngine, '_trigger_server_reload'):
+                ok = SelfHealingEngine._run_healing_pipeline(error_info, incident, '/compute/')
+
+            self.assertTrue(ok)
+            incident.refresh_from_db()
+            self.assertEqual(incident.status, 'resolved')
+            self.assertTrue(incident.git_pushed)
+
+            date_str = timezone.now().strftime('%Y%m%d')
+            expected_branch = f"self-healing-{date_str}-{incident.id}"
+            pushed_sha = git(['rev-parse', f'refs/heads/{expected_branch}'], origin_dir)
+            self.assertEqual(pushed_sha, incident.git_commit_hash)
+            self.assertEqual(git(['rev-parse', 'refs/heads/main'], origin_dir), old_origin_main)
+            self.assertEqual(git(['rev-parse', 'refs/heads/self-healing'], origin_dir), old_origin_main)
+
+            # Part 2: Non-origin-moved push failure (e.g. permission denied) must NOT rerun tests or retry
+            def fake_run_git(args, cwd, timeout=None):
+                if args and args[0] == 'push':
+                    return MagicMock(returncode=1, stdout='', stderr='remote: Permission to repo.git denied')
+                if args and args[0] == 'rev-parse':
+                    return MagicMock(returncode=0, stdout='abc1234\n', stderr='')
+                return MagicMock(returncode=0, stdout='', stderr='')
+
+            with patch.object(SelfHealingEngine, '_run_git', side_effect=fake_run_git), \
+                 patch.object(SelfHealingEngine, '_run_full_tests') as mock_retest:
+                _, pushed_perm = SelfHealingEngine._commit_and_push_in_worktree(
+                    worktree_dir=str(live_dir),
+                    relative_file='sample_app/views.py',
+                    commit_msg='fix(self-healing): repair sample_app/views.py (ZeroDivisionError)',
+                    push_branch='main',
+                    base_branch='main',
+                )
+            self.assertFalse(pushed_perm)
+            mock_retest.assert_not_called()
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
 
