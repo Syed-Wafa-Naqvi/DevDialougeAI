@@ -2226,7 +2226,7 @@ class SelfHealingEngineTestCase(TestCase):
         self.assertFalse(pushed)
         mock_run.assert_not_called()
 
-    @override_settings(SELF_HEALING_AUTO_COMMIT=True)
+    @override_settings(SELF_HEALING_AUTO_COMMIT=True, SELF_HEALING_AUTO_PUSH=False)
     @patch('core.self_healing.subprocess.run')
     def test_auto_commit_commits_only_target_file_and_never_pushes(self, mock_run):
         from core.self_healing import SelfHealingEngine
@@ -2242,11 +2242,389 @@ class SelfHealingEngineTestCase(TestCase):
         self.assertFalse(pushed)
         called_cmds = [call.args[0] for call in mock_run.call_args_list]
         for cmd in called_cmds:
-            self.assertNotIn('push', cmd, f"git push must never be called: {cmd}")
+            self.assertNotIn('push', cmd, f"git push must never be called when AUTO_PUSH is False: {cmd}")
         commit_cmds = [c for c in called_cmds if len(c) >= 2 and c[0] == 'git' and c[1] == 'commit']
         self.assertEqual(len(commit_cmds), 1)
         self.assertIn('--only', commit_cmds[0])
         self.assertIn(target, commit_cmds[0])
+
+    def _create_temp_bare_and_live_repos(self):
+        """Creates a temporary bare origin repo and a cloned live repo with a tiny manage.py test harness."""
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        tmp_root = Path(tempfile.mkdtemp(prefix='test_sh18_'))
+        origin_dir = tmp_root / 'origin.git'
+        live_dir = tmp_root / 'live'
+
+        def git(args, cwd):
+            res = subprocess.run(['git'] + args, cwd=str(cwd), capture_output=True, text=True, check=True)
+            return res.stdout.strip()
+
+        origin_dir.mkdir()
+        git(['init', '--bare', '-b', 'main'], origin_dir)
+        git(['clone', str(origin_dir), str(live_dir)], tmp_root)
+        git(['config', 'user.email', 'bot@example.com'], live_dir)
+        git(['config', 'user.name', 'Test Bot'], live_dir)
+
+        (live_dir / 'sample_app').mkdir()
+        (live_dir / 'sample_app' / '__init__.py').write_text('', encoding='utf-8')
+        broken_code = (
+            "def compute(x):\n"
+            "    # BROKEN\n"
+            "    return x / 0\n"
+        )
+        (live_dir / 'sample_app' / 'views.py').write_text(broken_code, encoding='utf-8')
+        (live_dir / 'other.py').write_text("VALUE = 1\n", encoding='utf-8')
+        (live_dir / 'manage.py').write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "if len(sys.argv) >= 2 and sys.argv[1] == 'test':\n"
+            "    src = (Path(__file__).resolve().parent / 'sample_app' / 'views.py').read_text(encoding='utf-8')\n"
+            "    if 'FIXED_OK' in src:\n"
+            "        sys.exit(0)\n"
+            "    sys.stderr.write('Test failed: sample_app/views.py still broken\\n')\n"
+            "    sys.exit(1)\n",
+            encoding='utf-8',
+        )
+        git(['add', '.'], live_dir)
+        git(['commit', '-m', 'initial commit'], live_dir)
+        git(['push', '-u', 'origin', 'main'], live_dir)
+        return tmp_root, origin_dir, live_dir, git
+
+    def test_issue_18_passing_fix_committed_and_pushed_only_repaired_file(self):
+        import shutil
+        from chat.models import SelfHealingIncident
+        from core.self_healing import SelfHealingEngine
+
+        tmp_root, origin_dir, live_dir, git = self._create_temp_bare_and_live_repos()
+        try:
+            old_origin_head = git(['rev-parse', 'refs/heads/main'], origin_dir)
+            target = str(live_dir / 'sample_app' / 'views.py')
+            fixed_code = "def compute(x):\n    # FIXED_OK\n    return x\n"
+
+            incident = SelfHealingIncident.objects.create(
+                error_type='ZeroDivisionError',
+                error_message='SECRET_EXCEPTION_DETAIL_DO_NOT_COMMIT',
+                offending_file='sample_app/views.py',
+                offending_line=3,
+                status='investigating',
+            )
+            error_info = {
+                'error_type': 'ZeroDivisionError',
+                'error_message': 'SECRET_EXCEPTION_DETAIL_DO_NOT_COMMIT',
+                'traceback': '',
+                'offending_file': target,
+                'relative_file': 'sample_app/views.py',
+                'offending_line': 3,
+                'func_name': 'compute',
+                'code_context': '',
+            }
+
+            with override_settings(
+                BASE_DIR=live_dir,
+                SELF_HEALING_ENABLED=True,
+                SELF_HEALING_AUTO_COMMIT=False,
+                SELF_HEALING_AUTO_PUSH=True,
+                SELF_HEALING_PUSH_BRANCH='main',
+                SELF_HEALING_TEST_TIMEOUT=60,
+            ), patch.object(SelfHealingEngine, '_generate_ai_fix', return_value=fixed_code), \
+               patch.object(SelfHealingEngine, '_trigger_server_reload'):
+                ok = SelfHealingEngine._run_healing_pipeline(error_info, incident, '/compute/')
+
+            self.assertTrue(ok)
+            incident.refresh_from_db()
+            self.assertEqual(incident.status, 'resolved')
+            self.assertTrue(incident.git_committed)
+            self.assertTrue(incident.git_pushed)
+
+            new_origin_head = git(['rev-parse', 'refs/heads/main'], origin_dir)
+            self.assertNotEqual(new_origin_head, old_origin_head)
+            self.assertEqual(incident.git_commit_hash, new_origin_head)
+
+            changed_files = git(['show', '--name-only', '--pretty=', new_origin_head], origin_dir).splitlines()
+            self.assertEqual(changed_files, ['sample_app/views.py'])
+
+            commit_msg = git(['log', '-1', '--pretty=%B', new_origin_head], origin_dir)
+            self.assertIn('sample_app/views.py', commit_msg)
+            self.assertIn('ZeroDivisionError', commit_msg)
+            self.assertNotIn('SECRET_EXCEPTION_DETAIL_DO_NOT_COMMIT', commit_msg)
+
+            self.assertEqual((live_dir / 'sample_app' / 'views.py').read_text(encoding='utf-8'), fixed_code)
+            self.assertFalse((live_dir / 'sample_app' / 'views.py.bak.self_healing').exists())
+            wt_list = [ln for ln in git(['worktree', 'list'], live_dir).splitlines() if ln.strip()]
+            self.assertEqual(len(wt_list), 1)
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def test_issue_18_failing_fix_neither_pushed_nor_written_to_live(self):
+        import shutil
+        from chat.models import SelfHealingIncident
+        from core.self_healing import SelfHealingEngine
+
+        tmp_root, origin_dir, live_dir, git = self._create_temp_bare_and_live_repos()
+        try:
+            old_origin_head = git(['rev-parse', 'refs/heads/main'], origin_dir)
+            target = str(live_dir / 'sample_app' / 'views.py')
+            original_content = (live_dir / 'sample_app' / 'views.py').read_text(encoding='utf-8')
+            bad_candidate = "def compute(x):\n    # STILL_FAILS\n    return x / 0\n"
+
+            incident = SelfHealingIncident.objects.create(
+                error_type='ZeroDivisionError',
+                error_message='division by zero',
+                offending_file='sample_app/views.py',
+                offending_line=3,
+                status='investigating',
+            )
+            error_info = {
+                'error_type': 'ZeroDivisionError',
+                'error_message': 'division by zero',
+                'traceback': '',
+                'offending_file': target,
+                'relative_file': 'sample_app/views.py',
+                'offending_line': 3,
+                'func_name': 'compute',
+                'code_context': '',
+            }
+
+            with override_settings(
+                BASE_DIR=live_dir,
+                SELF_HEALING_ENABLED=True,
+                SELF_HEALING_AUTO_PUSH=True,
+                SELF_HEALING_PUSH_BRANCH='main',
+                SELF_HEALING_TEST_TIMEOUT=60,
+            ), patch.object(SelfHealingEngine, '_generate_ai_fix', return_value=bad_candidate), \
+               patch.object(SelfHealingEngine, '_trigger_server_reload'):
+                ok = SelfHealingEngine._run_healing_pipeline(error_info, incident, '/compute/')
+
+            self.assertFalse(ok)
+            incident.refresh_from_db()
+            self.assertEqual(incident.status, 'failed')
+            self.assertFalse(incident.git_pushed)
+            self.assertEqual(git(['rev-parse', 'refs/heads/main'], origin_dir), old_origin_head)
+            self.assertEqual((live_dir / 'sample_app' / 'views.py').read_text(encoding='utf-8'), original_content)
+            self.assertFalse((live_dir / 'sample_app' / 'views.py.bak.self_healing').exists())
+            wt_list = [ln for ln in git(['worktree', 'list'], live_dir).splitlines() if ln.strip()]
+            self.assertEqual(len(wt_list), 1)
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def test_issue_18_auto_push_false_never_pushes(self):
+        import shutil
+        from chat.models import SelfHealingIncident
+        from core.self_healing import SelfHealingEngine
+
+        tmp_root, origin_dir, live_dir, git = self._create_temp_bare_and_live_repos()
+        try:
+            old_origin_head = git(['rev-parse', 'refs/heads/main'], origin_dir)
+            target = str(live_dir / 'sample_app' / 'views.py')
+            fixed_code = "def compute(x):\n    # FIXED_OK\n    return x\n"
+
+            incident = SelfHealingIncident.objects.create(
+                error_type='ZeroDivisionError',
+                error_message='division by zero',
+                offending_file='sample_app/views.py',
+                offending_line=3,
+                status='investigating',
+            )
+            error_info = {
+                'error_type': 'ZeroDivisionError',
+                'error_message': 'division by zero',
+                'traceback': '',
+                'offending_file': target,
+                'relative_file': 'sample_app/views.py',
+                'offending_line': 3,
+                'func_name': 'compute',
+                'code_context': '',
+            }
+
+            with override_settings(
+                BASE_DIR=live_dir,
+                SELF_HEALING_ENABLED=True,
+                SELF_HEALING_AUTO_COMMIT=False,
+                SELF_HEALING_AUTO_PUSH=False,
+                SELF_HEALING_PUSH_BRANCH='main',
+                SELF_HEALING_TEST_TIMEOUT=60,
+            ), patch.object(SelfHealingEngine, '_generate_ai_fix', return_value=fixed_code), \
+               patch.object(SelfHealingEngine, '_trigger_server_reload'):
+                ok = SelfHealingEngine._run_healing_pipeline(error_info, incident, '/compute/')
+
+            self.assertTrue(ok)
+            incident.refresh_from_db()
+            self.assertEqual(incident.status, 'resolved')
+            self.assertFalse(incident.git_pushed)
+            self.assertEqual(git(['rev-parse', 'refs/heads/main'], origin_dir), old_origin_head)
+            self.assertEqual((live_dir / 'sample_app' / 'views.py').read_text(encoding='utf-8'), fixed_code)
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def test_issue_18_rejected_push_retries_once_with_rebase_no_force(self):
+        import shutil
+        from chat.models import SelfHealingIncident
+        from core.self_healing import SelfHealingEngine
+
+        tmp_root, origin_dir, live_dir, git = self._create_temp_bare_and_live_repos()
+        try:
+            target = str(live_dir / 'sample_app' / 'views.py')
+            fixed_code = "def compute(x):\n    # FIXED_OK\n    return x\n"
+
+            # Prepare a second clone to advance origin/main while healing is in progress
+            other_clone = tmp_root / 'other_clone'
+            git(['clone', str(origin_dir), str(other_clone)], tmp_root)
+            git(['config', 'user.email', 'dev@example.com'], other_clone)
+            git(['config', 'user.name', 'Other Dev'], other_clone)
+
+            pushed_concurrent = {'done': False, 'sha': ''}
+
+            def fake_ai_fix(*args, **kwargs):
+                if not pushed_concurrent['done']:
+                    (other_clone / 'other.py').write_text("VALUE = 2\n", encoding='utf-8')
+                    git(['add', 'other.py'], other_clone)
+                    git(['commit', '-m', 'concurrent commit'], other_clone)
+                    git(['push', 'origin', 'main'], other_clone)
+                    pushed_concurrent['sha'] = git(['rev-parse', 'HEAD'], other_clone)
+                    pushed_concurrent['done'] = True
+                return fixed_code
+
+            incident = SelfHealingIncident.objects.create(
+                error_type='ZeroDivisionError',
+                error_message='division by zero',
+                offending_file='sample_app/views.py',
+                offending_line=3,
+                status='investigating',
+            )
+            error_info = {
+                'error_type': 'ZeroDivisionError',
+                'error_message': 'division by zero',
+                'traceback': '',
+                'offending_file': target,
+                'relative_file': 'sample_app/views.py',
+                'offending_line': 3,
+                'func_name': 'compute',
+                'code_context': '',
+            }
+
+            with override_settings(
+                BASE_DIR=live_dir,
+                SELF_HEALING_ENABLED=True,
+                SELF_HEALING_AUTO_PUSH=True,
+                SELF_HEALING_PUSH_BRANCH='main',
+                SELF_HEALING_TEST_TIMEOUT=60,
+            ), patch.object(SelfHealingEngine, '_generate_ai_fix', side_effect=fake_ai_fix), \
+               patch.object(SelfHealingEngine, '_trigger_server_reload'):
+                ok = SelfHealingEngine._run_healing_pipeline(error_info, incident, '/compute/')
+
+            self.assertTrue(ok)
+            incident.refresh_from_db()
+            self.assertEqual(incident.status, 'resolved')
+            self.assertTrue(incident.git_pushed)
+
+            # Both concurrent commit and repair commit must be in origin/main history (proving rebase, no --force)
+            ancestry = git(['rev-list', 'refs/heads/main'], origin_dir).splitlines()
+            self.assertIn(pushed_concurrent['sha'], ancestry)
+            self.assertEqual(ancestry[0], incident.git_commit_hash)
+            self.assertEqual((live_dir / 'sample_app' / 'views.py').read_text(encoding='utf-8'), fixed_code)
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def test_issue_18_live_file_with_unpushed_changes_not_pushed(self):
+        import shutil
+        from chat.models import SelfHealingIncident
+        from core.self_healing import SelfHealingEngine
+
+        tmp_root, origin_dir, live_dir, git = self._create_temp_bare_and_live_repos()
+        try:
+            old_origin_head = git(['rev-parse', 'refs/heads/main'], origin_dir)
+            target = str(live_dir / 'sample_app' / 'views.py')
+            # Local unpushed modification to the live file
+            (live_dir / 'sample_app' / 'views.py').write_text(
+                "def compute(x):\n    # LOCAL_UNPUSHED_WIP\n    return x / 0\n",
+                encoding='utf-8',
+            )
+            fixed_code = "def compute(x):\n    # LOCAL_UNPUSHED_WIP FIXED_OK\n    return x\n"
+
+            incident = SelfHealingIncident.objects.create(
+                error_type='ZeroDivisionError',
+                error_message='division by zero',
+                offending_file='sample_app/views.py',
+                offending_line=3,
+                status='investigating',
+            )
+            error_info = {
+                'error_type': 'ZeroDivisionError',
+                'error_message': 'division by zero',
+                'traceback': '',
+                'offending_file': target,
+                'relative_file': 'sample_app/views.py',
+                'offending_line': 3,
+                'func_name': 'compute',
+                'code_context': '',
+            }
+
+            with override_settings(
+                BASE_DIR=live_dir,
+                SELF_HEALING_ENABLED=True,
+                SELF_HEALING_AUTO_PUSH=True,
+                SELF_HEALING_PUSH_BRANCH='main',
+                SELF_HEALING_TEST_TIMEOUT=60,
+            ), patch.object(SelfHealingEngine, '_generate_ai_fix', return_value=fixed_code), \
+               patch.object(SelfHealingEngine, '_trigger_server_reload'):
+                ok = SelfHealingEngine._run_healing_pipeline(error_info, incident, '/compute/')
+
+            self.assertTrue(ok)
+            incident.refresh_from_db()
+            self.assertEqual(incident.status, 'resolved')
+            self.assertFalse(incident.git_pushed)
+            self.assertEqual(git(['rev-parse', 'refs/heads/main'], origin_dir), old_origin_head)
+            self.assertEqual((live_dir / 'sample_app' / 'views.py').read_text(encoding='utf-8'), fixed_code)
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def test_issue_18_protected_paths_secret_scan_daily_cap_and_startup_cleanup(self):
+        import os
+        from django.utils import timezone
+        from chat.models import SelfHealingIncident
+        from core.self_healing import SelfHealingEngine
+
+        # 1. Protected paths
+        for protected in (
+            'core/self_healing.py',
+            'core/middleware.py',
+            'config/settings.py',
+            'chat/migrations/0001_initial.py',
+            'chat/tests.py',
+            'chat/test_extra.py',
+        ):
+            self.assertTrue(SelfHealingEngine.is_protected_path(protected), f"Expected protected: {protected}")
+        self.assertFalse(SelfHealingEngine.is_protected_path('chat/views.py'))
+
+        # 2. Secret detection
+        with patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'sk-ant-supersecretkey12345'}):
+            self.assertIsNotNone(SelfHealingEngine._contains_environment_secrets("KEY = 'sk-ant-supersecretkey12345'\n"))
+            self.assertIsNone(SelfHealingEngine._contains_environment_secrets("def ok():\n    return 1\n"))
+
+        # 3. Daily auto-push cap (3 per day)
+        now = timezone.now()
+        for i in range(3):
+            SelfHealingIncident.objects.create(
+                error_type='RuntimeError',
+                error_message=f'err {i}',
+                offending_file='sample_app/views.py',
+                status='resolved',
+                git_pushed=True,
+                resolved_at=now,
+            )
+        self.assertGreaterEqual(SelfHealingEngine._daily_auto_push_count(), 3)
+
+        # 4. Startup cleanup marks old investigating/repairing incidents as failed
+        stale_inv = SelfHealingIncident.objects.create(error_type='E1', error_message='m1', status='investigating')
+        stale_rep = SelfHealingIncident.objects.create(error_type='E2', error_message='m2', status='repairing')
+        SelfHealingEngine.cleanup_stale_incidents()
+        stale_inv.refresh_from_db()
+        stale_rep.refresh_from_db()
+        self.assertEqual(stale_inv.status, 'failed')
+        self.assertEqual(stale_rep.status, 'failed')
 
 
 

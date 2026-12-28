@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -33,6 +34,27 @@ class SelfHealingEngine:
     """
 
     MAX_HEALING_ATTEMPTS = 3
+    MAX_DAILY_AUTO_PUSHES = 3
+    GIT_COMMAND_TIMEOUT = 60
+    PROTECTED_FILES = frozenset({
+        "core/self_healing.py",
+        "core/middleware.py",
+    })
+    _SECRET_ENV_SUBSTRINGS = (
+        "API_KEY",
+        "SECRET_KEY",
+        "SECRET",
+        "PASSWORD",
+        "TOKEN",
+        "PRIVATE_KEY",
+    )
+    _SECRET_PREFIXES = (
+        "sk-ant-",
+        "sk-proj-",
+        "AIzaSy",
+        "ghp_",
+        "github_pat_",
+    )
     _healing_lock = threading.Lock()
     _state_lock = threading.Lock()
 
@@ -133,6 +155,132 @@ class SelfHealingEngine:
             return str(candidate)
         except Exception:
             return None
+
+    @classmethod
+    def is_protected_path(cls, relative_file: Optional[str]) -> bool:
+        """
+        Returns True for sensitive/infrastructure paths that must never be auto-repaired:
+        core/self_healing.py, core/middleware.py, config/*, migrations, and tests.
+        """
+        if not relative_file:
+            return True
+        rel_posix = relative_file.replace("\\", "/").lstrip("./")
+        if rel_posix in cls.PROTECTED_FILES:
+            return True
+        parts = [p for p in rel_posix.split("/") if p]
+        if not parts:
+            return True
+        if parts[0] == "config":
+            return True
+        if "migrations" in parts or "tests" in parts:
+            return True
+        basename = parts[-1].lower()
+        if basename == "tests.py" or basename.startswith("test_") or basename.endswith("_test.py"):
+            return True
+        return False
+
+    @classmethod
+    def _contains_environment_secrets(cls, code: str) -> Optional[str]:
+        """
+        Scans candidate code for any API key, password, or SECRET_KEY value present
+        in the environment or Django settings. Returns the matched label (never the value)
+        if a secret is found, else None.
+        """
+        if not code:
+            return None
+
+        secret_candidates = []
+        for env_key, env_val in os.environ.items():
+            upper_k = env_key.upper()
+            if any(sub in upper_k for sub in cls._SECRET_ENV_SUBSTRINGS):
+                val = (env_val or "").strip()
+                if len(val) >= 8 and val.lower() not in ("true", "false", "none", "null"):
+                    secret_candidates.append((env_key, val))
+
+        for setting_name in ("SECRET_KEY", "FIELD_ENCRYPTION_KEY", "EMAIL_HOST_PASSWORD"):
+            val = getattr(settings, setting_name, None)
+            if isinstance(val, str) and len(val.strip()) >= 8:
+                secret_candidates.append((setting_name, val.strip()))
+
+        for label, secret_val in secret_candidates:
+            if secret_val in code:
+                return label
+
+        for prefix in cls._SECRET_PREFIXES:
+            if prefix in code:
+                return f"prefix:{prefix}"
+
+        return None
+
+    @classmethod
+    def _daily_auto_push_count(cls) -> int:
+        try:
+            from chat.models import SelfHealingIncident
+            today_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
+            return SelfHealingIncident.objects.filter(
+                git_pushed=True,
+                resolved_at__gte=today_start,
+            ).count()
+        except Exception as exc:
+            logger.warning("[SELF-HEALING] Could not query daily auto-push count: %s", exc)
+            return 0
+
+    @classmethod
+    def cleanup_stale_incidents(cls) -> int:
+        """
+        On server startup, marks any lingering 'investigating' or 'repairing' incidents as 'failed'.
+        """
+        try:
+            from chat.models import SelfHealingIncident
+            updated = SelfHealingIncident.objects.filter(
+                status__in=['investigating', 'repairing']
+            ).update(status='failed')
+            if updated:
+                logger.info("[SELF-HEALING STARTUP] Marked %d stale incident(s) as failed.", updated)
+            return updated
+        except Exception:
+            return 0
+
+    @classmethod
+    def _run_git(cls, args: list, cwd: str, timeout: Optional[int] = None) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env['GIT_TERMINAL_PROMPT'] = '0'
+        return subprocess.run(
+            ['git'] + list(args),
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout or cls.GIT_COMMAND_TIMEOUT,
+        )
+
+    @classmethod
+    def _atomic_write_file(cls, target_file: str, content: str) -> None:
+        target_path = Path(target_file)
+        fd, tmp_path = tempfile.mkstemp(
+            dir=str(target_path.parent),
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, str(target_path))
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+            raise
+
+    @classmethod
+    def _format_commit_message(cls, relative_file: str, error_type: str) -> str:
+        """Commit message contains ONLY the repaired file name and error type."""
+        rel_posix = relative_file.replace("\\", "/")
+        return f"fix(self-healing): repair {rel_posix} ({error_type})"
 
     @classmethod
     def extract_error_details(cls, exc: Exception, tb=None) -> Dict[str, Any]:
@@ -282,6 +430,19 @@ class SelfHealingEngine:
 
         req_path = getattr(request, 'path', '/') if request else "/"
 
+        # If a healing cycle is already running, reuse its active incident instead of creating duplicates
+        if cls._healing_lock.locked():
+            logger.info("[SELF-HEALING] Healing pipeline already active; subsuming %s at %s.", error_info["error_type"], req_path)
+            active = cls.get_status().get("active_incident") or {}
+            return {
+                "incident_id": active.get("id", int(time.time())),
+                "error_type": error_info["error_type"],
+                "error_message": error_info["error_message"],
+                "offending_file": error_info["relative_file"],
+                "offending_line": error_info["offending_line"],
+                "request_path": req_path,
+            }
+
         logger.warning(
             "[SELF-HEALING TRIGGERED] %s: %s in %s:%d (Path: %s)",
             error_info["error_type"],
@@ -346,48 +507,113 @@ class SelfHealingEngine:
     @classmethod
     def _run_healing_pipeline(cls, error_info: Dict[str, Any], incident_obj, request_path: str) -> bool:
         """
-        Executes the autonomous healing lifecycle under the thread lock.
+        Executes the autonomous healing lifecycle under the thread lock:
+        1. Reject protected paths and check safety gate.
+        2. Fetch origin and create an isolated temporary git worktree outside BASE_DIR.
+        3. Synthesize, syntax-check, and run the full test suite inside the worktree
+           (never modifying live files before tests pass).
+        4. When SELF_HEALING_AUTO_PUSH is True and eligible, commit only the repaired file
+           and push to origin HEAD:<branch> (retrying once with fetch+rebase+retest on reject,
+           never using --force).
+        5. Persist final incident status/commit/push metadata BEFORE updating live code.
+        6. Apply the verified fix to the live repo (fast-forward merge if clean on push branch,
+           otherwise atomic file write) and always remove the temporary worktree.
         """
         if not cls._healing_lock.acquire(blocking=False):
             logger.info("[SELF-HEALING] Healing pipeline already running. Subsuming error into active cycle.")
             return False
 
         target_file = error_info["offending_file"]
-        backup_file = f"{target_file}.bak.self_healing"
+        relative_file = (error_info.get("relative_file") or "").replace("\\", "/")
+        repo_root = str(Path(settings.BASE_DIR).resolve())
+        worktree_dir = None
         success = False
 
+        def _mark_incident_failed():
+            if incident_obj:
+                try:
+                    incident_obj.status = 'failed'
+                    incident_obj.save(update_fields=['status'])
+                except Exception:
+                    pass
+
         try:
+            # 0. Protected path guard
+            if cls.is_protected_path(relative_file):
+                logger.warning("[SELF-HEALING] Refusing to auto-repair protected path: %s", relative_file)
+                cls.update_state("failed", "protected_path", f"Protected file cannot be auto-repaired: {relative_file}")
+                _mark_incident_failed()
+                return False
+
             # 1. Safety Check
             cls.update_state("diagnosing", "safety_check", "Verifying active jobs and request quiet window...")
             if not cls.is_safe_to_heal(timeout_seconds=4.0):
                 logger.warning("[SELF-HEALING] Safety gate timed out. Aborting healing pipeline.")
                 cls.update_state("failed", "safety_gate_timeout", "Aborted: active jobs or in-flight requests did not drain in time.")
-                if incident_obj:
-                    try:
-                        incident_obj.status = 'failed'
-                        incident_obj.save(update_fields=['status'])
-                    except Exception:
-                        pass
+                _mark_incident_failed()
                 return False
 
             if not os.path.exists(target_file):
                 logger.error("[SELF-HEALING] Target file %s does not exist on disk.", target_file)
                 cls.update_state("failed", "target_missing", f"File {target_file} not found.")
-                return False
-
-            # 2. Backup Target File
-            try:
-                shutil.copyfile(target_file, backup_file)
-                logger.info("[SELF-HEALING] Backed up %s to %s", target_file, backup_file)
-            except Exception as e:
-                logger.error("[SELF-HEALING] Failed to create backup: %s", e)
-                cls.update_state("failed", "backup_failed", str(e))
+                _mark_incident_failed()
                 return False
 
             with open(target_file, 'r', encoding='utf-8') as f:
                 original_code = f.read()
 
-            # 3. AI Repair & Multi-tier Verification Loop
+            push_branch = (getattr(settings, 'SELF_HEALING_PUSH_BRANCH', 'main') or 'main').strip()
+            auto_push = bool(getattr(settings, 'SELF_HEALING_AUTO_PUSH', False))
+            auto_commit = bool(getattr(settings, 'SELF_HEALING_AUTO_COMMIT', False))
+            origin_ref = f"origin/{push_branch}"
+
+            # 2. Fetch origin and prepare isolated temporary worktree outside BASE_DIR
+            cls.update_state("diagnosing", "worktree_setup", f"Fetching origin and creating isolated worktree for {origin_ref}...")
+            fetch_res = cls._run_git(['fetch', 'origin'], cwd=repo_root)
+            origin_available = False
+            if fetch_res.returncode == 0:
+                verify_origin = cls._run_git(['rev-parse', '--verify', origin_ref], cwd=repo_root)
+                origin_available = (verify_origin.returncode == 0)
+            else:
+                logger.warning("[SELF-HEALING GIT] git fetch origin failed: %s", (fetch_res.stderr or fetch_res.stdout).strip())
+
+            has_unpushed_local_changes = False
+            skip_push_reason = ""
+            if origin_available:
+                origin_blob = cls._run_git(['show', f"{origin_ref}:{relative_file}"], cwd=repo_root)
+                if origin_blob.returncode != 0 or origin_blob.stdout != original_code:
+                    has_unpushed_local_changes = True
+                    skip_push_reason = (
+                        f"Live file {relative_file} differs from {origin_ref}; "
+                        "healing locally and skipping push to preserve unpushed work."
+                    )
+                    logger.info("[SELF-HEALING GIT] %s", skip_push_reason)
+            else:
+                has_unpushed_local_changes = True
+                skip_push_reason = f"Remote ref {origin_ref} unavailable; healing locally without pushing."
+                logger.info("[SELF-HEALING GIT] %s", skip_push_reason)
+
+            worktree_dir = tempfile.mkdtemp(prefix='devdialogue_heal_wt_')
+            # Remove the empty dir so git worktree add can create it cleanly
+            os.rmdir(worktree_dir)
+
+            base_ref = origin_ref if (origin_available and not has_unpushed_local_changes) else 'HEAD'
+            wt_add = cls._run_git(['worktree', 'add', '--detach', worktree_dir, base_ref], cwd=repo_root)
+            if wt_add.returncode != 0:
+                logger.error("[SELF-HEALING GIT] Failed to create worktree from %s: %s", base_ref, (wt_add.stderr or wt_add.stdout).strip())
+                cls.update_state("failed", "worktree_failed", "Failed to create temporary git worktree.")
+                _mark_incident_failed()
+                return False
+
+            wt_target_file = os.path.join(worktree_dir, *relative_file.split('/'))
+            os.makedirs(os.path.dirname(wt_target_file), exist_ok=True)
+            if has_unpushed_local_changes:
+                # Test against the live unpushed file content inside the isolated worktree
+                with open(wt_target_file, 'w', encoding='utf-8') as f:
+                    f.write(original_code)
+            wt_baseline_code = original_code
+
+            # 3. AI Repair & Full Test Verification Loop (inside worktree ONLY)
             candidate_code = None
             last_error = ""
 
@@ -420,61 +646,42 @@ class SelfHealingEngine:
 
                 # Verification Step 1: AST & Compilation
                 cls.update_state("verifying", "ast_syntax_check", "Executing AST validation and bytecode compilation...")
-                syntax_ok, syntax_err = cls._verify_syntax(candidate_code, error_info["relative_file"], original_code=original_code)
+                syntax_ok, syntax_err = cls._verify_syntax(candidate_code, relative_file, original_code=original_code)
                 if not syntax_ok:
                     logger.warning("[SELF-HEALING] Attempt %d AST syntax check failed: %s", attempt, syntax_err)
                     last_error = f"SyntaxError in generated code: {syntax_err}"
                     continue
 
-                # Verification Step 2: Write candidate and run test suite
-                cls.update_state("verifying", "regression_tests", "Executing automated test suite against candidate code...")
+                # Verification Step 2: Write candidate in worktree ONLY and run full test suite
+                cls.update_state("verifying", "regression_tests", "Executing full automated test suite in isolated worktree...")
                 test_ok = False
                 test_err = ""
                 try:
-                    with open(target_file, 'w', encoding='utf-8') as f:
+                    with open(wt_target_file, 'w', encoding='utf-8') as f:
                         f.write(candidate_code)
-                    test_ok, test_err = cls._run_app_tests(error_info["relative_file"])
+                    test_ok, test_err = cls._run_full_tests(worktree_dir)
                 except Exception as ex:
                     test_ok = False
                     test_err = str(ex)
                 finally:
                     if not test_ok:
-                        with open(target_file, 'w', encoding='utf-8') as f:
-                            f.write(original_code)
+                        with open(wt_target_file, 'w', encoding='utf-8') as f:
+                            f.write(wt_baseline_code)
 
                 if not test_ok:
                     logger.warning("[SELF-HEALING] Attempt %d test suite failed: %s", attempt, test_err)
                     last_error = f"Automated test regression: {test_err}"
                     continue
 
-                # All checks passed!
                 success = True
-                logger.info("[SELF-HEALING] Code patch verified with 0 errors on attempt %d!", attempt)
+                logger.info("[SELF-HEALING] Code patch verified with 0 errors in worktree on attempt %d!", attempt)
                 break
 
             if not success:
-                logger.error("[SELF-HEALING] All %d repair attempts failed. Restoring from backup.", cls.MAX_HEALING_ATTEMPTS)
-                if os.path.exists(backup_file):
-                    shutil.copyfile(backup_file, target_file)
-                    try:
-                        os.remove(backup_file)
-                    except Exception:
-                        pass
+                logger.error("[SELF-HEALING] All %d repair attempts failed. Live file untouched.", cls.MAX_HEALING_ATTEMPTS)
                 cls.update_state("failed", "repair_exhausted", f"Failed after {cls.MAX_HEALING_ATTEMPTS} attempts: {last_error}")
-                if incident_obj:
-                    try:
-                        incident_obj.status = 'failed'
-                        incident_obj.save(update_fields=['status'])
-                    except Exception:
-                        pass
+                _mark_incident_failed()
                 return False
-
-            # Clean up backup
-            if os.path.exists(backup_file):
-                try:
-                    os.remove(backup_file)
-                except Exception:
-                    pass
 
             if incident_obj:
                 try:
@@ -483,17 +690,39 @@ class SelfHealingEngine:
                 except Exception:
                     pass
 
-            # 4. Version Control: Optional Local Git Commit (never pushes)
-            git_commit_hash, git_pushed = "", False
-            if getattr(settings, 'SELF_HEALING_AUTO_COMMIT', False):
-                cls.update_state("reloading", "git_version_control", "Committing verified patch locally...")
-                git_commit_hash, git_pushed = cls._commit_fix(
-                    target_file=target_file,
-                    relative_file=error_info["relative_file"],
-                    error_type=error_info["error_type"],
-                    attempt=cls._current_state.get("attempts", 1)
+            # 4. Version Control: Commit in worktree and optionally auto-push to origin
+            git_commit_hash = ""
+            git_pushed = False
+            commit_msg = cls._format_commit_message(relative_file, error_info["error_type"])
+
+            can_push = auto_push
+            if can_push and has_unpushed_local_changes:
+                can_push = False
+                logger.info("[SELF-HEALING PUSH SKIPPED] %s", skip_push_reason)
+            if can_push:
+                leaked_secret = cls._contains_environment_secrets(candidate_code)
+                if leaked_secret:
+                    can_push = False
+                    skip_push_reason = f"Push blocked: candidate code contains sensitive value ({leaked_secret})."
+                    logger.warning("[SELF-HEALING PUSH BLOCKED] %s", skip_push_reason)
+            if can_push:
+                daily_pushes = cls._daily_auto_push_count()
+                if daily_pushes >= cls.MAX_DAILY_AUTO_PUSHES:
+                    can_push = False
+                    skip_push_reason = f"Daily auto-push cap ({cls.MAX_DAILY_AUTO_PUSHES}) reached ({daily_pushes} today)."
+                    logger.warning("[SELF-HEALING PUSH BLOCKED] %s", skip_push_reason)
+
+            if can_push:
+                cls.update_state("reloading", "git_version_control", f"Committing and pushing verified patch to origin/{push_branch}...")
+                git_commit_hash, git_pushed = cls._commit_and_push_in_worktree(
+                    worktree_dir=worktree_dir,
+                    relative_file=relative_file,
+                    commit_msg=commit_msg,
+                    push_branch=push_branch,
                 )
 
+            # 5. Persist final incident status, commit hash, and git_pushed BEFORE updating the live file
+            # (because updating live code triggers server reload!)
             if incident_obj:
                 try:
                     incident_obj.git_committed = bool(git_commit_hash)
@@ -502,36 +731,71 @@ class SelfHealingEngine:
                     incident_obj.status = 'resolved'
                     incident_obj.resolved_at = timezone.now()
                     incident_obj.save(update_fields=['git_committed', 'git_pushed', 'git_commit_hash', 'status', 'resolved_at'])
-                except Exception:
-                    pass
+                except Exception as db_err:
+                    logger.warning("[SELF-HEALING] Failed to save final incident metadata before live update: %s", db_err)
 
-            # 5. Hot-Reload Application Server
+            # 6. Update live code LAST (fast-forward merge if clean & on push_branch, otherwise atomic file write)
+            cls.update_state("reloading", "apply_live_fix", f"Applying verified fix to {relative_file}...")
+            applied_via_ff = False
+            if git_pushed:
+                status_proc = cls._run_git(['status', '--porcelain'], cwd=repo_root)
+                branch_proc = cls._run_git(['rev-parse', '--abbrev-ref', 'HEAD'], cwd=repo_root)
+                live_clean = (status_proc.returncode == 0 and not status_proc.stdout.strip())
+                on_push_branch = (branch_proc.returncode == 0 and branch_proc.stdout.strip() == push_branch)
+                if live_clean and on_push_branch:
+                    cls._run_git(['fetch', 'origin'], cwd=repo_root)
+                    ff_proc = cls._run_git(['merge', '--ff-only', origin_ref], cwd=repo_root)
+                    if ff_proc.returncode == 0:
+                        applied_via_ff = True
+                        logger.info("[SELF-HEALING LIVE] Fast-forward merged %s into live repo.", origin_ref)
+                    else:
+                        logger.warning("[SELF-HEALING LIVE] Fast-forward merge failed (%s); falling back to atomic write.", (ff_proc.stderr or ff_proc.stdout).strip())
+
+            if not applied_via_ff:
+                cls._atomic_write_file(target_file, candidate_code)
+                logger.info("[SELF-HEALING LIVE] Atomically wrote verified fix to %s.", relative_file)
+                if auto_commit and not git_pushed:
+                    local_hash, _ = cls._commit_fix(
+                        target_file=target_file,
+                        relative_file=relative_file,
+                        error_type=error_info["error_type"],
+                        attempt=cls._current_state.get("attempts", 1),
+                    )
+                    if local_hash and incident_obj:
+                        try:
+                            incident_obj.git_committed = True
+                            incident_obj.git_commit_hash = local_hash
+                            incident_obj.save(update_fields=['git_committed', 'git_commit_hash'])
+                            git_commit_hash = local_hash
+                        except Exception:
+                            pass
+
+            # 7. Hot-Reload Application Server
             cls.update_state("reloading", "hot_reload", "Triggering application worker hot-reload...")
             cls._trigger_server_reload()
 
-            time.sleep(1.0)
             cls.update_state(
                 status="restored",
                 step="restored",
-                message=f"Autonomously repaired {error_info['relative_file']} ({git_commit_hash[:7] if git_commit_hash else 'verified'}). Services restored.",
+                message=f"Autonomously repaired {relative_file} ({git_commit_hash[:7] if git_commit_hash else 'verified'}). Services restored.",
                 last_incident=cls._current_state.get("active_incident")
             )
             return True
 
         except Exception as e:
             logger.exception("[SELF-HEALING PIPELINE CRASH] %s", str(e))
-            if os.path.exists(backup_file):
-                try:
-                    shutil.copyfile(backup_file, target_file)
-                except Exception:
-                    pass
             cls.update_state("failed", "pipeline_exception", str(e))
+            _mark_incident_failed()
             return False
         finally:
-            if not success and os.path.exists(backup_file):
+            if worktree_dir:
                 try:
-                    shutil.copyfile(backup_file, target_file)
-                    os.remove(backup_file)
+                    cls._run_git(['worktree', 'remove', '--force', worktree_dir], cwd=repo_root)
+                except Exception:
+                    pass
+                shutil.rmtree(worktree_dir, ignore_errors=True)
+                try:
+                    cls._run_git(['worktree', 'prune'], cwd=repo_root)
                 except Exception:
                     pass
             cls._healing_lock.release()
@@ -646,43 +910,115 @@ class SelfHealingEngine:
         return True, ""
 
     @classmethod
-    def _run_app_tests(cls, relative_file: str) -> Tuple[bool, str]:
+    def _run_full_tests(cls, worktree_dir: str) -> Tuple[bool, str]:
         """
-        Executes the relevant Django test suite to verify no regressions were introduced.
+        Executes the full Django test suite inside the isolated worktree.
+        Uses SELF_HEALING_TEST_TIMEOUT (default 600s).
         """
-        base_dir = str(settings.BASE_DIR)
-        app_name = relative_file.split('/')[0] if '/' in relative_file else 'chat'
-        
-        # Target test module based on app
-        test_target = f"{app_name}.tests"
-        if app_name == 'chat':
-            test_target = "chat.tests.ChatTestCase"
-        elif app_name not in ('chat', 'generator', 'llm_engine', 'accounts', 'exporter'):
-            test_target = "chat.tests.ChatTestCase"
-
-        cmd = [sys.executable, 'manage.py', 'test', '--keepdb', test_target]
-        logger.info("[SELF-HEALING TEST] Running test target: %s", test_target)
+        timeout_seconds = int(getattr(settings, 'SELF_HEALING_TEST_TIMEOUT', 600))
+        cmd = [sys.executable, 'manage.py', 'test']
+        logger.info("[SELF-HEALING TEST] Running full test suite in %s (timeout=%ds)", worktree_dir, timeout_seconds)
 
         env = dict(os.environ)
-        env['DEVDIALOGUE_HEALING_VERIFICATION'] = '1'
+        env.pop('DEVDIALOGUE_HEALING_VERIFICATION', None)
+        env['SELF_HEALING_ENABLED'] = 'False'
+        env['SELF_HEALING_AUTO_COMMIT'] = 'False'
+        env['SELF_HEALING_AUTO_PUSH'] = 'False'
 
         try:
             proc = subprocess.run(
                 cmd,
-                cwd=base_dir,
+                cwd=worktree_dir,
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=60
+                timeout=timeout_seconds,
             )
             if proc.returncode == 0:
                 return True, ""
             return False, (proc.stderr or proc.stdout)[-800:]
         except subprocess.TimeoutExpired:
-            return False, "Test suite timed out after 60s"
+            return False, f"Full test suite timed out after {timeout_seconds}s"
         except Exception as e:
             logger.warning("[SELF-HEALING TEST EXECUTION ERROR] %s", e)
             return False, f"Test execution failed: {str(e)}"
+
+    @classmethod
+    def _run_app_tests(cls, relative_file: str, worktree_dir: Optional[str] = None) -> Tuple[bool, str]:
+        """Backward-compatible wrapper that runs the full test suite."""
+        return cls._run_full_tests(worktree_dir or str(settings.BASE_DIR))
+
+    @classmethod
+    def _commit_and_push_in_worktree(
+        cls,
+        worktree_dir: str,
+        relative_file: str,
+        commit_msg: str,
+        push_branch: str,
+    ) -> Tuple[str, bool]:
+        """
+        Commits ONLY the repaired file in the worktree and pushes HEAD:<push_branch>
+        to origin with GIT_TERMINAL_PROMPT=0 and a 60s timeout.
+        If push is rejected because origin moved, fetches, rebases, reruns the full
+        test suite, and retries the push once (never uses --force).
+        """
+        commit_hash = ""
+        pushed = False
+        origin_ref = f"origin/{push_branch}"
+
+        add_res = cls._run_git(['add', '--', relative_file], cwd=worktree_dir)
+        if add_res.returncode != 0:
+            logger.error("[SELF-HEALING GIT] git add failed: %s", (add_res.stderr or add_res.stdout).strip())
+            return "", False
+
+        commit_res = cls._run_git(['commit', '--only', '-m', commit_msg, '--', relative_file], cwd=worktree_dir)
+        if commit_res.returncode != 0:
+            logger.info("[SELF-HEALING GIT COMMIT NOTE] %s", (commit_res.stdout or commit_res.stderr).strip())
+            return "", False
+
+        hash_res = cls._run_git(['rev-parse', 'HEAD'], cwd=worktree_dir)
+        commit_hash = hash_res.stdout.strip() if hash_res.returncode == 0 else ""
+
+        push_res = cls._run_git(['push', 'origin', f"HEAD:{push_branch}"], cwd=worktree_dir)
+        if push_res.returncode == 0:
+            logger.info("[SELF-HEALING GIT] Pushed %s to origin/%s.", commit_hash[:7], push_branch)
+            return commit_hash, True
+
+        logger.warning(
+            "[SELF-HEALING GIT] Initial push to origin/%s rejected (%s). Fetching, rebasing, retesting, and retrying once...",
+            push_branch,
+            (push_res.stderr or push_res.stdout).strip()[:300],
+        )
+
+        # Retry once: fetch -> rebase -> rerun full tests -> push (never --force)
+        fetch_res = cls._run_git(['fetch', 'origin'], cwd=worktree_dir)
+        if fetch_res.returncode != 0:
+            logger.error("[SELF-HEALING GIT] Retry fetch failed: %s", (fetch_res.stderr or fetch_res.stdout).strip())
+            return commit_hash, False
+
+        rebase_res = cls._run_git(['rebase', origin_ref], cwd=worktree_dir)
+        if rebase_res.returncode != 0:
+            logger.error("[SELF-HEALING GIT] Rebase onto %s failed; aborting rebase.", origin_ref)
+            cls._run_git(['rebase', '--abort'], cwd=worktree_dir)
+            return commit_hash, False
+
+        retest_ok, retest_err = cls._run_full_tests(worktree_dir)
+        if not retest_ok:
+            logger.error("[SELF-HEALING GIT] Full test suite failed after rebase: %s", retest_err)
+            return commit_hash, False
+
+        hash_res2 = cls._run_git(['rev-parse', 'HEAD'], cwd=worktree_dir)
+        if hash_res2.returncode == 0:
+            commit_hash = hash_res2.stdout.strip()
+
+        retry_push = cls._run_git(['push', 'origin', f"HEAD:{push_branch}"], cwd=worktree_dir)
+        if retry_push.returncode == 0:
+            logger.info("[SELF-HEALING GIT] Retry push succeeded (%s -> origin/%s).", commit_hash[:7], push_branch)
+            pushed = True
+        else:
+            logger.error("[SELF-HEALING GIT] Retry push failed: %s", (retry_push.stderr or retry_push.stdout).strip()[:300])
+
+        return commit_hash, pushed
 
     @classmethod
     def _commit_fix(
@@ -694,7 +1030,7 @@ class SelfHealingEngine:
     ) -> Tuple[str, bool]:
         """
         Creates a local git commit containing ONLY the repaired file when
-        SELF_HEALING_AUTO_COMMIT is enabled. Never pushes to any remote.
+        SELF_HEALING_AUTO_COMMIT is enabled. Does not push.
         """
         if not getattr(settings, 'SELF_HEALING_AUTO_COMMIT', False):
             return "", False
@@ -703,16 +1039,14 @@ class SelfHealingEngine:
         commit_hash = ""
 
         try:
-            commit_msg = f"fix(self-healing): autonomously repaired {relative_file} for {error_type} [attempt {attempt}]"
-            res = subprocess.run(
-                ['git', 'commit', '--only', '-m', commit_msg, '--', target_file],
+            commit_msg = cls._format_commit_message(relative_file, error_type)
+            res = cls._run_git(
+                ['commit', '--only', '-m', commit_msg, '--', target_file],
                 cwd=base_dir,
-                capture_output=True,
-                text=True
             )
             if res.returncode == 0:
                 logger.info("[SELF-HEALING GIT] Successfully committed fix locally: %s", commit_msg)
-                hash_proc = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=base_dir, capture_output=True, text=True)
+                hash_proc = cls._run_git(['rev-parse', 'HEAD'], cwd=base_dir)
                 commit_hash = hash_proc.stdout.strip()
             else:
                 logger.info("[SELF-HEALING GIT COMMIT NOTE] %s", res.stdout or res.stderr)

@@ -146,3 +146,22 @@ RUNTIME_CHECKS_TIMEOUT=60
 RUNTIME_CHECKS_VENV_PATH=/path/to/venv/bin/python
 ```
 
+---
+
+## Autonomous Self-Healing (Optional & Feature-Flagged)
+
+DevDialogue AI includes an optional self-healing engine (`core/self_healing.py`) that isolates candidate fixes in a temporary git worktree outside the project directory, runs the full Django test suite before touching live code, and optionally commits and pushes verified fixes to `origin`.
+
+- Disabled by default (`SELF_HEALING_ENABLED=False`, `SELF_HEALING_AUTO_PUSH=False`).
+- Never auto-repairs `core/self_healing.py`, `core/middleware.py`, `config/`, migrations, or test files.
+- Enforces a cap of 3 auto-pushes per day, scans candidate code for environment secrets, and skips pushing when the live file has unpushed local changes.
+
+### Configuration (`.env`)
+```env
+SELF_HEALING_ENABLED=False
+SELF_HEALING_AUTO_COMMIT=False
+SELF_HEALING_AUTO_PUSH=False
+SELF_HEALING_PUSH_BRANCH=main
+SELF_HEALING_TEST_TIMEOUT=600
+```
+
