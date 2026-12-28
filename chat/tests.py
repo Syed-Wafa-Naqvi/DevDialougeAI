@@ -1829,6 +1829,86 @@ class ChatTestCase(TestCase):
         self.assertEqual(del_resp.status_code, 200)
         self.assertEqual(del_resp.json().get('completeness_score'), 60)
 
+    def test_issue_17_stream_attachment_url_and_safe_serve_attachment_headers(self):
+        """Regression test (#17): stream returns /api/attachments/<id>/; HTML/SVG download with nosniff; quoted filenames work."""
+        from django.core.files.base import ContentFile
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from chat.models import MessageAttachment
+
+        # 1. Stream endpoint must return /api/attachments/<id>/ in both source and done events (not /media/)
+        sess = Session.objects.create(user=self.user, mode='mode1', status='active')
+        txt_file = SimpleUploadedFile('notes.txt', b'hello specs', content_type='text/plain')
+        resp_stream = self.client.post(
+            f'/api/chat/{sess.id}/stream/',
+            data={'message': 'Review notes', 'file': txt_file, 'provider': 'mock'},
+            format='multipart',
+        )
+        self.assertEqual(resp_stream.status_code, 200)
+        raw_stream = b"".join(resp_stream.streaming_content).decode('utf-8')
+        events = [
+            json.loads(line[len('data: '):])
+            for line in raw_stream.splitlines()
+            if line.startswith('data: ')
+        ]
+        att = MessageAttachment.objects.filter(session=sess).first()
+        self.assertIsNotNone(att)
+        expected_url = f'/api/attachments/{att.id}/'
+
+        try:
+            source_events = [e for e in events if e.get('type') == 'source' and 'notes.txt' in e.get('title', '')]
+            self.assertTrue(source_events)
+            self.assertEqual(source_events[0].get('url_or_path'), expected_url)
+
+            done_events = [e for e in events if e.get('type') == 'done']
+            self.assertTrue(done_events)
+            self.assertEqual(done_events[-1]['attachment']['file_url'], expected_url)
+
+            # 2. HTML and SVG attachments must be served as downloads (attachment) with X-Content-Type-Options: nosniff
+            for fname, body in (
+                ('report.html', b'<html><script>alert(1)</script></html>'),
+                ('diagram.svg', b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+            ):
+                active_att = MessageAttachment.objects.create(
+                    session=sess,
+                    file_name=fname,
+                    file_type='text',
+                    file_size=len(body),
+                )
+                active_att.file.save(fname, ContentFile(body), save=True)
+                try:
+                    r = self.client.get(f'/api/attachments/{active_att.id}/')
+                    self.assertEqual(r.status_code, 200)
+                    cd = r.get('Content-Disposition', '')
+                    self.assertTrue(cd.lower().startswith('attachment'), f"Expected attachment disposition for {fname}, got: {cd}")
+                    self.assertEqual(r.get('X-Content-Type-Options'), 'nosniff')
+                finally:
+                    if active_att.file:
+                        active_att.file.delete(save=False)
+
+            # 3. Filename containing quotes must produce a valid, safe Content-Disposition header
+            quoted_name = 'spec "v2" final.txt'
+            quoted_att = MessageAttachment.objects.create(
+                session=sess,
+                file_name=quoted_name,
+                file_type='text',
+                file_size=5,
+            )
+            quoted_att.file.save('spec_v2_final.txt', ContentFile(b'hello'), save=True)
+            try:
+                rq = self.client.get(f'/api/attachments/{quoted_att.id}/')
+                self.assertEqual(rq.status_code, 200)
+                cd_q = rq.get('Content-Disposition', '')
+                self.assertEqual(rq.get('X-Content-Type-Options'), 'nosniff')
+                # Unescaped raw 'filename="spec "v2" final.txt"' breaks the header
+                self.assertNotIn('filename="spec "v2" final.txt"', cd_q)
+                self.assertIn('filename', cd_q.lower())
+            finally:
+                if quoted_att.file:
+                    quoted_att.file.delete(save=False)
+        finally:
+            if att.file:
+                att.file.delete(save=False)
+
 
 class SelfHealingEngineTestCase(TestCase):
     """Unit and integration test suite for DevDialogue AI Autonomous Self-Healing Engine."""

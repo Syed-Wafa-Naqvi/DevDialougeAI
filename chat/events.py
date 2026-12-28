@@ -5,6 +5,7 @@ import re
 from typing import Generator, Dict, Any, Optional
 from django.utils import timezone
 from django.core.cache import cache
+from django.urls import reverse
 from chat.models import Session, Message, ProjectFile, ProjectPlan
 from chat.state_machine import SessionStateMachine
 from dialogue.completeness import CompletenessEngine
@@ -291,7 +292,7 @@ def _stream_agent_response_inner(
         ))
         yield format_sse(AgentEvent.source(
             title=f"Attached: {attachment.file_name}",
-            url_or_path=attachment.file.url if attachment.file else attachment.file_name,
+            url_or_path=reverse('serve_attachment', args=[attachment.id]) if attachment.file else attachment.file_name,
             kind=attachment.file_type
         ))
         yield format_sse(AgentEvent.tool_result(
@@ -864,7 +865,7 @@ def _stream_agent_response_inner(
         'file_name': attachment.file_name,
         'file_type': attachment.file_type,
         'file_size': attachment.file_size,
-        'file_url': attachment.file.url if attachment.file else None
+        'file_url': reverse('serve_attachment', args=[attachment.id]) if attachment.file else None
     } if attachment else None
 
     # Step 6: Emit Done Event

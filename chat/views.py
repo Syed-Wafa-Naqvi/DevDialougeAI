@@ -1313,9 +1313,21 @@ def serve_attachment_view(request, attachment_id):
     if not attachment.file or not attachment.file.storage.exists(attachment.file.name):
         raise Http404("Attachment file not found.")
 
-    content_type, _ = mimetypes.guess_type(attachment.file_name)
-    response = FileResponse(attachment.file.open('rb'), content_type=content_type or 'application/octet-stream')
-    response['Content-Disposition'] = f'inline; filename="{attachment.file_name}"'
+    raw_name = os.path.basename((attachment.file_name or "attachment").replace("\r", "").replace("\n", "")) or "attachment"
+    content_type, _ = mimetypes.guess_type(raw_name)
+    ext = os.path.splitext(raw_name)[1].lower()
+    is_active_content = (
+        ext in ('.html', '.htm', '.xhtml', '.svg', '.svgz')
+        or (content_type or '').lower() in ('text/html', 'application/xhtml+xml', 'image/svg+xml')
+    )
+
+    response = FileResponse(
+        attachment.file.open('rb'),
+        as_attachment=is_active_content,
+        filename=raw_name,
+        content_type=content_type or 'application/octet-stream',
+    )
+    response['X-Content-Type-Options'] = 'nosniff'
     return response
 
 
