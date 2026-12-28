@@ -206,6 +206,7 @@ LLM_PURPOSE_ROUTING = {
     'plan': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o'), ('claude', 'claude-sonnet-5-5'), ('deepseek', 'deepseek-chat'), ('free', 'qwen-2.5-coder')],
     'codegen': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o'), ('claude', 'claude-sonnet-5-5'), ('deepseek', 'deepseek-chat'), ('free', 'qwen-2.5-coder')],
     'repair': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o'), ('claude', 'claude-sonnet-5-5'), ('deepseek', 'deepseek-chat'), ('free', 'qwen-2.5-coder')],
+    'self_healing': [('claude', 'claude-sonnet-5-5'), ('openai', 'gpt-4o'), ('deepseek', 'deepseek-coder'), ('gemini', 'gemini-2.5-flash-lite'), ('free', 'qwen-2.5-coder')],
     'summary': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o-mini'), ('free', 'llama-3.3-70b')],
 }
 

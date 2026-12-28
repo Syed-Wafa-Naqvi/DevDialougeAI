@@ -641,7 +641,12 @@ class SelfHealingEngine:
                 )
 
                 if not candidate_code:
-                    last_error = "LLM returned empty or unparseable code."
+                    last_error = "LLM returned empty, invalid, or non-matching edit payload."
+                    continue
+
+                if candidate_code == original_code:
+                    logger.warning("[SELF-HEALING] Attempt %d left %s unchanged; rejecting.", attempt, relative_file)
+                    last_error = "Candidate edit left the file unchanged."
                     continue
 
                 # Verification Step 1: AST & Compilation
@@ -801,6 +806,176 @@ class SelfHealingEngine:
             cls._healing_lock.release()
 
     @classmethod
+    def _build_file_context_for_prompt(
+        cls,
+        relative_file: str,
+        original_code: str,
+        offending_line: int = 0,
+        func_name: str = "",
+        large_file_threshold: int = 4000,
+    ) -> str:
+        """
+        For small files, returns the full file content.
+        For large files (e.g. chat/views.py), returns top-level imports plus the
+        enclosing failing function/class and nearby lines so the prompt stays compact.
+        """
+        if len(original_code) <= large_file_threshold:
+            return f"[CURRENT FILE CONTENT: {relative_file}]\n{original_code}"
+
+        lines = original_code.splitlines(keepends=True)
+        total_lines = len(lines)
+
+        # 1. Collect top-level imports
+        import_lines = []
+        try:
+            tree = ast.parse(original_code)
+            for node in tree.body:
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    s = max(1, getattr(node, 'lineno', 1))
+                    e = getattr(node, 'end_lineno', s)
+                    import_lines.extend(lines[s - 1:e])
+        except SyntaxError:
+            for ln in lines[:80]:
+                stripped = ln.lstrip()
+                if stripped.startswith(('import ', 'from ')):
+                    import_lines.append(ln)
+
+        # 2. Locate enclosing function/class around offending_line (or matching func_name)
+        focus_start = max(1, (offending_line or 1) - 30)
+        focus_end = min(total_lines, (offending_line or 1) + 40)
+        try:
+            tree = ast.parse(original_code)
+            best_node = None
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    n_start = getattr(node, 'lineno', 0)
+                    n_end = getattr(node, 'end_lineno', n_start)
+                    if offending_line and n_start <= offending_line <= n_end:
+                        if best_node is None or (n_end - n_start) < (
+                            getattr(best_node, 'end_lineno', 0) - getattr(best_node, 'lineno', 0)
+                        ):
+                            best_node = node
+                    elif not offending_line and func_name and node.name == func_name and best_node is None:
+                        best_node = node
+            if best_node is not None:
+                n_start = getattr(best_node, 'lineno', focus_start)
+                n_end = getattr(best_node, 'end_lineno', focus_end)
+                # Include decorators if present
+                if getattr(best_node, 'decorator_list', None):
+                    n_start = min(n_start, best_node.decorator_list[0].lineno)
+                if (n_end - n_start) <= 180:
+                    focus_start = max(1, n_start - 10)
+                    focus_end = min(total_lines, n_end + 10)
+                else:
+                    focus_start = max(n_start, (offending_line or n_start) - 45)
+                    focus_end = min(n_end, (offending_line or n_start) + 45)
+        except SyntaxError:
+            pass
+
+        imports_block = "".join(import_lines).strip()
+        focus_block = "".join(lines[focus_start - 1:focus_end])
+
+        parts = []
+        if imports_block:
+            parts.append(f"[FILE IMPORTS: {relative_file}]\n{imports_block}")
+        parts.append(
+            f"[FAILING FUNCTION & NEARBY CODE: {relative_file} (lines {focus_start}-{focus_end} of {total_lines})]\n"
+            f"{focus_block}"
+        )
+        return "\n\n".join(parts)
+
+    @classmethod
+    def _apply_edit_response(
+        cls,
+        raw_response: str,
+        relative_file: str,
+        original_code: str,
+    ) -> Tuple[Optional[str], str]:
+        """
+        Parses a JSON edit response and applies replace_in_file operation(s) to
+        relative_file using EditProtocolEngine. Rejects ambiguous matches, invalid
+        targets, and edits that leave the file unchanged.
+        """
+        from generator.protocol import EditProtocolEngine, ProtocolValidationError
+
+        if not raw_response or not raw_response.strip():
+            return None, "Empty AI response."
+
+        rel_posix = relative_file.replace("\\", "/")
+        try:
+            payload = EditProtocolEngine.parse_payload(raw_response)
+        except ProtocolValidationError as err:
+            return None, str(err)
+
+        # Normalize shorthand {"old": ..., "new": ...} or {"edits": [...]} into EditProtocolEngine schema
+        if "operations" not in payload:
+            if "old" in payload and "new" in payload:
+                payload = {
+                    "operations": [
+                        {
+                            "op": "replace_in_file",
+                            "path": rel_posix,
+                            "old": payload["old"],
+                            "new": payload["new"],
+                        }
+                    ]
+                }
+            elif isinstance(payload.get("edits"), list):
+                payload = {
+                    "operations": [
+                        {
+                            "op": "replace_in_file",
+                            "path": e.get("path") or rel_posix,
+                            "old": e.get("old"),
+                            "new": e.get("new"),
+                        }
+                        for e in payload["edits"]
+                        if isinstance(e, dict)
+                    ]
+                }
+
+        ops = payload.get("operations")
+        if not isinstance(ops, list) or not ops:
+            return None, "Payload must contain at least one replace_in_file operation."
+
+        normalized_ops = []
+        for idx, op in enumerate(ops):
+            if not isinstance(op, dict):
+                return None, f"Operation #{idx + 1} must be a JSON object."
+            op_type = op.get("op", "replace_in_file")
+            if op_type != "replace_in_file":
+                return None, f"Only 'replace_in_file' operations are allowed (got '{op_type}')."
+            op_path = (op.get("path") or rel_posix).replace("\\", "/")
+            if op_path != rel_posix:
+                return None, f"Operation #{idx + 1} targeted '{op_path}' instead of '{rel_posix}'."
+            if not op.get("old"):
+                return None, f"Operation #{idx + 1} has empty 'old' text."
+            normalized_ops.append({
+                "op": "replace_in_file",
+                "path": rel_posix,
+                "old": op["old"],
+                "new": op.get("new"),
+            })
+
+        try:
+            validated_ops = EditProtocolEngine.validate_operations(
+                {"operations": normalized_ops},
+                {rel_posix: original_code},
+            )
+            updated_files = EditProtocolEngine.apply_operations_atomically(
+                validated_ops,
+                {rel_posix: original_code},
+            )
+        except ProtocolValidationError as err:
+            return None, str(err)
+
+        updated_code = updated_files.get(rel_posix, original_code)
+        if updated_code == original_code:
+            return None, "Edit left the file unchanged."
+
+        return updated_code, ""
+
+    @classmethod
     def _generate_ai_fix(
         cls,
         error_info: Dict[str, Any],
@@ -809,21 +984,30 @@ class SelfHealingEngine:
         previous_failure: str = ""
     ) -> Optional[str]:
         """
-        Prompts LLMRouter with the exception context and whole source file to produce
-        the corrected file content.
+        Prompts LLMRouter with the exception context and either the full file (small files)
+        or imports + failing function/nearby code (large files), requesting small JSON
+        replace_in_file edits validated via EditProtocolEngine.
         """
         from llm_engine.router import LLMRouter
+
+        relative_file = (error_info.get('relative_file') or '').replace("\\", "/")
 
         system_prompt = (
             "You are DevDialogue AI's Autonomous Codebase Self-Healing Engine.\n"
             "An internal server runtime exception occurred in the DevDialogue AI Django application.\n"
-            "Your objective is to diagnose the root cause, fix the defect in the target file, and return "
-            "the COMPLETE, syntactically valid replacement Python file.\n\n"
+            "Your objective is to diagnose the root cause and return MINIMAL, targeted JSON edits "
+            "for the target file.\n\n"
+            "Return ONLY a valid JSON object matching this exact schema:\n"
+            "{\n"
+            '  "operations": [\n'
+            '    {"op": "replace_in_file", "path": "<relative_file>", "old": "<exact existing snippet>", "new": "<fixed snippet>"}\n'
+            "  ]\n"
+            "}\n\n"
             "Rules:\n"
-            "1. Output ONLY the raw Python source code for the file.\n"
-            "2. Preserve all existing valid classes, functions, routes, endpoints, imports, and docstrings.\n"
-            "3. Do not include markdown commentary, conversational pleasantries, or explanation.\n"
-            "4. Ensure 100% syntactically correct Python 3.12+ code."
+            "1. Output ONLY valid JSON (no prose or explanation).\n"
+            "2. Each 'old' snippet must match the existing file verbatim and EXACTLY ONCE (include enough surrounding lines to be unique).\n"
+            "3. Keep edits minimal and preserve all other existing classes, functions, routes, and imports.\n"
+            "4. Never return an edit that leaves the file unchanged."
         )
 
         feedback_section = ""
@@ -834,19 +1018,23 @@ class SelfHealingEngine:
                 f"Please correct the above failure while resolving the original defect."
             )
 
+        file_context = cls._build_file_context_for_prompt(
+            relative_file=relative_file,
+            original_code=original_code,
+            offending_line=error_info.get('offending_line', 0),
+            func_name=error_info.get('func_name', ''),
+        )
+
         prompt = (
             f"[INTERNAL RUNTIME EXCEPTION]\n"
             f"Exception Type: {error_info['error_type']}\n"
             f"Exception Message: {error_info['error_message']}\n"
-            f"Offending File: {error_info['relative_file']} (Line {error_info['offending_line']} in '{error_info['func_name']}')\n\n"
+            f"Offending File: {relative_file} (Line {error_info['offending_line']} in '{error_info['func_name']}')\n\n"
             f"[TRACEBACK]\n"
-            f"{error_info['traceback']}\n\n"
-            f"[CONTEXT AROUND OFFENDING LINE]\n"
-            f"{error_info['code_context']}\n"
+            f"{error_info['traceback']}\n"
             f"{feedback_section}\n\n"
-            f"[CURRENT FILE CONTENT: {error_info['relative_file']}]\n"
-            f"{original_code}\n\n"
-            f"Generate the complete, updated source code for {error_info['relative_file']} that fixes this error."
+            f"{file_context}\n\n"
+            f"Return ONLY the JSON edit payload targeting '{relative_file}'."
         )
 
         try:
@@ -855,8 +1043,11 @@ class SelfHealingEngine:
                 system_prompt=system_prompt,
                 purpose='self_healing'
             )
-            cleaned = cls._clean_code_response(raw_response)
-            return cleaned
+            updated_code, err = cls._apply_edit_response(raw_response, relative_file, original_code)
+            if err:
+                logger.warning("[SELF-HEALING EDIT REJECTED] Attempt %d: %s", attempt, err)
+                return None
+            return updated_code
         except Exception as e:
             logger.error("[SELF-HEALING AI CALL FAILED] %s", str(e))
             return None

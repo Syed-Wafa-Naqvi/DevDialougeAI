@@ -33,7 +33,7 @@ class DeepSeekProvider(BaseLLMProvider):
 
         req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=120) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
                 return data['choices'][0]['message']['content'].strip()
         except Exception as e:

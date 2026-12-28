@@ -2626,6 +2626,178 @@ class SelfHealingEngineTestCase(TestCase):
         self.assertEqual(stale_inv.status, 'failed')
         self.assertEqual(stale_rep.status, 'failed')
 
+    def test_issue_19_edit_fixes_bug_in_large_file_with_focused_prompt(self):
+        """Regression test (#19): small JSON edit fixes a bug in a file as large as chat/views.py without sending the whole file."""
+        from pathlib import Path
+        from core.self_healing import SelfHealingEngine
+
+        real_views = (Path(settings.BASE_DIR) / 'chat' / 'views.py').read_text(encoding='utf-8')
+        self.assertGreater(len(real_views), 40000)
+
+        # Plant a bug inside about_view in a copy of chat/views.py
+        marker = "def about_view(request):\n"
+        self.assertIn(marker, real_views)
+        buggy_line = "    _bug = 1 / 0\n"
+        buggy_views = real_views.replace(marker, marker + buggy_line, 1)
+        offending_line = buggy_views[:buggy_views.index(buggy_line)].count('\n') + 1
+
+        error_info = {
+            'error_type': 'ZeroDivisionError',
+            'error_message': 'division by zero',
+            'traceback': 'Traceback...\nZeroDivisionError: division by zero',
+            'offending_file': str(Path(settings.BASE_DIR) / 'chat' / 'views.py'),
+            'relative_file': 'chat/views.py',
+            'offending_line': offending_line,
+            'func_name': 'about_view',
+            'code_context': marker + buggy_line,
+        }
+
+        captured_prompts = []
+
+        def fake_llm_generate(prompt, system_prompt=None, purpose=None, **kwargs):
+            captured_prompts.append(prompt)
+            return json.dumps({
+                "operations": [
+                    {
+                        "op": "replace_in_file",
+                        "path": "chat/views.py",
+                        "old": marker + buggy_line,
+                        "new": marker,
+                    }
+                ]
+            })
+
+        with patch('llm_engine.router.LLMRouter.generate', side_effect=fake_llm_generate):
+            fixed = SelfHealingEngine._generate_ai_fix(error_info, buggy_views, attempt=1)
+
+        self.assertEqual(fixed, real_views)
+        self.assertEqual(len(captured_prompts), 1)
+        # Prompt must NOT send the whole ~75KB file; must send imports + failing function
+        self.assertLess(len(captured_prompts[0]), len(buggy_views) // 2)
+        self.assertIn("import ", captured_prompts[0])
+        self.assertIn("def about_view(request):", captured_prompts[0])
+
+    def test_issue_19_unchanged_file_and_ambiguous_old_text_rejected(self):
+        """Regression test (#19): unchanged fix is rejected and 'old' text matching twice is rejected."""
+        import shutil
+        from chat.models import SelfHealingIncident
+        from core.self_healing import SelfHealingEngine
+
+        sample = (
+            "def f():\n"
+            "    x = 1\n"
+            "    return x\n\n"
+            "def g():\n"
+            "    x = 1\n"
+            "    return x\n"
+        )
+        error_info = {
+            'error_type': 'ValueError',
+            'error_message': 'bad value',
+            'traceback': '',
+            'offending_file': '/tmp/sample.py',
+            'relative_file': 'sample.py',
+            'offending_line': 2,
+            'func_name': 'f',
+            'code_context': '',
+        }
+
+        # 1. 'old' matching twice must be rejected
+        ambiguous_json = json.dumps({
+            "operations": [
+                {
+                    "op": "replace_in_file",
+                    "path": "sample.py",
+                    "old": "    x = 1\n",
+                    "new": "    x = 2\n",
+                }
+            ]
+        })
+        with patch('llm_engine.router.LLMRouter.generate', return_value=ambiguous_json):
+            res_ambig = SelfHealingEngine._generate_ai_fix(error_info, sample, attempt=1)
+        self.assertIsNone(res_ambig)
+
+        # 2. An edit that leaves the file unchanged must be rejected
+        noop_json = json.dumps({
+            "operations": [
+                {
+                    "op": "replace_in_file",
+                    "path": "sample.py",
+                    "old": "def f():\n    x = 1\n",
+                    "new": "def f():\n    x = 1\n",
+                }
+            ]
+        })
+        with patch('llm_engine.router.LLMRouter.generate', return_value=noop_json):
+            res_noop = SelfHealingEngine._generate_ai_fix(error_info, sample, attempt=1)
+        self.assertIsNone(res_noop)
+
+        # 3. Pipeline itself also rejects an unchanged candidate even if tests would pass
+        tmp_root, origin_dir, live_dir, git = self._create_temp_bare_and_live_repos()
+        try:
+            # Make live file already pass tests so only the unchanged-file check can reject it
+            passing_code = "def compute(x):\n    # FIXED_OK\n    return x\n"
+            (live_dir / 'sample_app' / 'views.py').write_text(passing_code, encoding='utf-8')
+            git(['add', 'sample_app/views.py'], live_dir)
+            git(['commit', '-m', 'already passing'], live_dir)
+            git(['push', 'origin', 'main'], live_dir)
+
+            incident = SelfHealingIncident.objects.create(
+                error_type='RuntimeError',
+                error_message='transient',
+                offending_file='sample_app/views.py',
+                offending_line=1,
+                status='investigating',
+            )
+            pipe_err = {
+                'error_type': 'RuntimeError',
+                'error_message': 'transient',
+                'traceback': '',
+                'offending_file': str(live_dir / 'sample_app' / 'views.py'),
+                'relative_file': 'sample_app/views.py',
+                'offending_line': 1,
+                'func_name': 'compute',
+                'code_context': '',
+            }
+            with override_settings(
+                BASE_DIR=live_dir,
+                SELF_HEALING_ENABLED=True,
+                SELF_HEALING_AUTO_PUSH=False,
+                SELF_HEALING_TEST_TIMEOUT=60,
+            ), patch.object(SelfHealingEngine, '_generate_ai_fix', return_value=passing_code), \
+               patch.object(SelfHealingEngine, '_trigger_server_reload'):
+                ok = SelfHealingEngine._run_healing_pipeline(pipe_err, incident, '/')
+            self.assertFalse(ok)
+            incident.refresh_from_db()
+            self.assertEqual(incident.status, 'failed')
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def test_issue_19_routing_and_provider_timeouts(self):
+        """Regression test (#19): self_healing routing configured with strongest coding models first, and provider timeouts are 120s."""
+        from llm_engine.providers.gemini_provider import GeminiProvider
+        from llm_engine.providers.openai_provider import OpenAIProvider
+        from llm_engine.providers.deepseek_provider import DeepSeekProvider
+
+        routing = getattr(settings, 'LLM_PURPOSE_ROUTING', {})
+        self.assertIn('self_healing', routing)
+        self.assertEqual(routing['self_healing'][0][0], 'claude')
+
+        # Check 120s timeout on Gemini, OpenAI, and DeepSeek
+        for provider_cls, payload in (
+            (GeminiProvider, {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}),
+            (OpenAIProvider, {"choices": [{"message": {"content": "ok"}}]}),
+            (DeepSeekProvider, {"choices": [{"message": {"content": "ok"}}]}),
+        ):
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps(payload).encode('utf-8')
+            mock_resp.__enter__.return_value = mock_resp
+            mock_resp.__exit__.return_value = False
+            with patch('urllib.request.urlopen', return_value=mock_resp) as mock_open:
+                p = provider_cls(api_key='test-key')
+                p.generate_completion('hi')
+                self.assertEqual(mock_open.call_args.kwargs.get('timeout'), 120, f"Expected 120s timeout for {provider_cls.__name__}")
+
 
 
 
