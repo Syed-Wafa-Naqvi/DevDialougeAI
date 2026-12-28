@@ -997,7 +997,7 @@ def send_message_api(request, session_id):
     
     from chat.state_machine import SessionStateMachine
     from generator.jobs import JobConcurrencyError
-    from llm_engine.router import UsageLimitExceededError
+    from llm_engine.router import UsageLimitExceededError, ProviderNotConfiguredError
 
     try:
         user_msgs = [m for m in history if m['role'] == 'user']
@@ -1049,6 +1049,12 @@ def send_message_api(request, session_id):
                     SessionStateMachine.transition_to(session, 'srs_ready')
                 else:
                     response_text = InterviewerService.generate_next_question(history, provider_name=provider_name, session=session, user=request.user)
+    except ProviderNotConfiguredError as pnc:
+        return JsonResponse({
+            'error': str(pnc),
+            'response': str(pnc),
+            'status': session.status
+        }, status=400)
     except JobConcurrencyError:
         return JsonResponse({
             'error': 'A generation job is already active for this session. Please wait for it to complete.',

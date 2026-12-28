@@ -21,6 +21,11 @@ class UsageLimitExceededError(Exception):
     pass
 
 
+class ProviderNotConfiguredError(ValueError):
+    """Raised when an explicitly requested AI provider has no API key configured."""
+    pass
+
+
 class LLMRouter:
     @staticmethod
     def get_provider(provider_name: str = None, purpose: str = 'chat', user = None):
@@ -65,19 +70,19 @@ class LLMRouter:
         elif requested == 'gemini':
             if gemini_key:
                 return GeminiProvider(api_key=gemini_key)
-            raise ValueError("Gemini is not configured. Please add a Gemini API key in Settings.")
+            raise ProviderNotConfiguredError("Gemini is not configured. Please add a Gemini API key in Settings.")
         elif requested == 'openai':
             if openai_key:
                 return OpenAIProvider(api_key=openai_key)
-            raise ValueError("OpenAI is not configured. Please add an OpenAI API key in Settings.")
+            raise ProviderNotConfiguredError("OpenAI is not configured. Please add an OpenAI API key in Settings.")
         elif requested == 'claude':
             if claude_key:
                 return ClaudeProvider(api_key=claude_key)
-            raise ValueError("Claude is not configured. Please add a Claude API key in Settings.")
+            raise ProviderNotConfiguredError("Claude is not configured. Please add a Claude API key in Settings.")
         elif requested == 'deepseek':
             if deepseek_key:
                 return DeepSeekProvider(api_key=deepseek_key)
-            raise ValueError("DeepSeek is not configured. Please add a DeepSeek API key in Settings.")
+            raise ProviderNotConfiguredError("DeepSeek is not configured. Please add a DeepSeek API key in Settings.")
 
         # 2. Check Purpose Routing Table in settings if configured
         purpose_routing = getattr(settings, 'LLM_PURPOSE_ROUTING', {})

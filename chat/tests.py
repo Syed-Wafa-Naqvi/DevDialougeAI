@@ -1726,6 +1726,70 @@ class ChatTestCase(TestCase):
             self.assertIn('Generation cancelled.', last_msg.content)
             self.assertNotIn('Incremental Generation Complete', last_msg.content)
 
+    @override_settings(USE_MOCK_LLM=False)
+    def test_issue_15_unconfigured_claude_shows_clear_error_on_send_and_stream(self):
+        """Regression test (#15): choosing Claude without a key returns 400 on send and error+done SSE on stream."""
+        import os
+
+        clean_env = {
+            'ANTHROPIC_API_KEY': '',
+            'CLAUDE_API_KEY': '',
+            'GEMINI_API_KEY': 'server-gemini-key',
+            'OPENAI_API_KEY': '',
+            'DEEPSEEK_API_KEY': '',
+        }
+
+        sess = Session.objects.create(user=self.user, mode='mode1', status='active')
+
+        with patch.dict(os.environ, clean_env):
+            # 1. send_message_api must return HTTP 400 with "Claude is not configured"
+            resp_send = self.client.post(
+                f'/api/chat/{sess.id}/send/',
+                data=json.dumps({'message': 'Build a todo app', 'provider': 'claude'}),
+                content_type='application/json',
+            )
+            self.assertEqual(resp_send.status_code, 400)
+            send_data = resp_send.json()
+            self.assertIn('Claude is not configured', send_data.get('error', ''))
+
+            # 2. stream_chat_api must emit an error event containing "Claude is not configured" followed by a done event
+            resp_stream = self.client.post(
+                f'/api/chat/{sess.id}/stream/',
+                data=json.dumps({'message': 'Build a todo app', 'provider': 'claude'}),
+                content_type='application/json',
+            )
+            self.assertEqual(resp_stream.status_code, 200)
+            raw_stream = b"".join(resp_stream.streaming_content).decode('utf-8')
+            events = [
+                json.loads(line[len('data: '):])
+                for line in raw_stream.splitlines()
+                if line.startswith('data: ')
+            ]
+            error_events = [e for e in events if e.get('type') == 'error']
+            self.assertTrue(error_events, f"Expected error SSE event, got: {events}")
+            self.assertIn('Claude is not configured', error_events[0].get('message', ''))
+            self.assertEqual(events[-1].get('type'), 'done')
+
+    def test_issue_15_unexpected_stream_exception_sends_error_and_done_events(self):
+        """Regression test (#15): unexpected exceptions inside stream_agent_response emit error + done instead of breaking the stream."""
+        sess = Session.objects.create(user=self.user, mode='mode1', status='active')
+        with patch('dialogue.interviewer.InterviewerService.generate_next_question', side_effect=RuntimeError('boom')):
+            resp = self.client.post(
+                f'/api/chat/{sess.id}/stream/',
+                data=json.dumps({'message': 'Hello', 'provider': 'mock'}),
+                content_type='application/json',
+            )
+            self.assertEqual(resp.status_code, 200)
+            raw_stream = b"".join(resp.streaming_content).decode('utf-8')
+
+        events = [
+            json.loads(line[len('data: '):])
+            for line in raw_stream.splitlines()
+            if line.startswith('data: ')
+        ]
+        self.assertTrue(any(e.get('type') == 'error' for e in events), f"Expected error event, got: {events}")
+        self.assertEqual(events[-1].get('type'), 'done')
+
 
 class SelfHealingEngineTestCase(TestCase):
     """Unit and integration test suite for DevDialogue AI Autonomous Self-Healing Engine."""

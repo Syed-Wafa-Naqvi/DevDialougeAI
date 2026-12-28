@@ -156,6 +156,59 @@ def stream_agent_response(
     Emits real-time agent activity: thinking steps, tool invocations, file actions,
     sources referenced, token-by-token answer chunks, and final completion metadata.
     """
+    from llm_engine.router import ProviderNotConfiguredError, UsageLimitExceededError
+
+    start_time = time.time()
+    try:
+        yield from _stream_agent_response_inner(
+            session=session,
+            user_content=user_content,
+            provider_name=provider_name,
+            action=action,
+            user=user,
+            request_id=request_id,
+            attachment=attachment,
+            edit_message_id=edit_message_id,
+            run_sync=run_sync,
+        )
+    except ProviderNotConfiguredError as pnc_err:
+        yield format_sse(AgentEvent.error(str(pnc_err), code="provider_not_configured"))
+        yield format_sse(AgentEvent.done(
+            status="failed",
+            total_duration_ms=int((time.time() - start_time) * 1000),
+            session_status=session.status,
+        ))
+    except UsageLimitExceededError as ule_err:
+        yield format_sse(AgentEvent.error(str(ule_err), code="usage_limit_exceeded"))
+        yield format_sse(AgentEvent.done(
+            status="failed",
+            total_duration_ms=int((time.time() - start_time) * 1000),
+            session_status=session.status,
+        ))
+    except Exception:
+        logger.exception("Unhandled exception in stream_agent_response")
+        yield format_sse(AgentEvent.error(
+            "An unexpected error occurred while generating the response. Please try again.",
+            code="internal_error",
+        ))
+        yield format_sse(AgentEvent.done(
+            status="failed",
+            total_duration_ms=int((time.time() - start_time) * 1000),
+            session_status=session.status,
+        ))
+
+
+def _stream_agent_response_inner(
+    session: Session,
+    user_content: str,
+    provider_name: Optional[str] = None,
+    action: Optional[str] = None,
+    user = None,
+    request_id: Optional[str] = None,
+    attachment: Optional[Any] = None,
+    edit_message_id: Optional[Any] = None,
+    run_sync: bool = False
+) -> Generator[str, None, None]:
     start_time = time.time()
     user = user or session.user
     
