@@ -2798,6 +2798,71 @@ class SelfHealingEngineTestCase(TestCase):
                 p.generate_completion('hi')
                 self.assertEqual(mock_open.call_args.kwargs.get('timeout'), 120, f"Expected 120s timeout for {provider_cls.__name__}")
 
+    def test_issue_20_missing_push_branch_pushes_incident_branch_and_leaves_main_untouched(self):
+        """Regression test (#20): SELF_HEALING_PUSH_BRANCH='self-healing' (missing on origin) pushes to self-healing/<date>-<id>, leaves main untouched, and updates live file directly."""
+        import shutil
+        from django.utils import timezone
+        from chat.models import SelfHealingIncident
+        from core.self_healing import SelfHealingEngine
+
+        tmp_root, origin_dir, live_dir, git = self._create_temp_bare_and_live_repos()
+        try:
+            old_origin_main = git(['rev-parse', 'refs/heads/main'], origin_dir)
+            target = str(live_dir / 'sample_app' / 'views.py')
+            fixed_code = "def compute(x):\n    # FIXED_OK\n    return x\n"
+
+            incident = SelfHealingIncident.objects.create(
+                error_type='ZeroDivisionError',
+                error_message='division by zero',
+                offending_file='sample_app/views.py',
+                offending_line=3,
+                status='investigating',
+            )
+            error_info = {
+                'error_type': 'ZeroDivisionError',
+                'error_message': 'division by zero',
+                'traceback': '',
+                'offending_file': target,
+                'relative_file': 'sample_app/views.py',
+                'offending_line': 3,
+                'func_name': 'compute',
+                'code_context': '',
+            }
+
+            with override_settings(
+                BASE_DIR=live_dir,
+                SELF_HEALING_ENABLED=True,
+                SELF_HEALING_AUTO_PUSH=True,
+                SELF_HEALING_BASE_BRANCH='main',
+                SELF_HEALING_PUSH_BRANCH='self-healing',
+                SELF_HEALING_TEST_TIMEOUT=60,
+            ), patch.object(SelfHealingEngine, '_generate_ai_fix', return_value=fixed_code), \
+               patch.object(SelfHealingEngine, '_trigger_server_reload'):
+                ok = SelfHealingEngine._run_healing_pipeline(error_info, incident, '/compute/')
+
+            self.assertTrue(ok)
+            incident.refresh_from_db()
+            self.assertEqual(incident.status, 'resolved')
+            self.assertTrue(incident.git_committed)
+            self.assertTrue(incident.git_pushed)
+
+            # main on origin must NOT be changed
+            self.assertEqual(git(['rev-parse', 'refs/heads/main'], origin_dir), old_origin_main)
+
+            # New branch self-healing/<YYYYMMDD>-<id> must exist on origin with the repair commit
+            date_str = timezone.now().strftime('%Y%m%d')
+            expected_branch = f"self-healing/{date_str}-{incident.id}"
+            pushed_sha = git(['rev-parse', f'refs/heads/{expected_branch}'], origin_dir)
+            self.assertEqual(pushed_sha, incident.git_commit_hash)
+            changed_files = git(['show', '--name-only', '--pretty=', pushed_sha], origin_dir).splitlines()
+            self.assertEqual(changed_files, ['sample_app/views.py'])
+
+            # Live file updated directly
+            self.assertEqual((live_dir / 'sample_app' / 'views.py').read_text(encoding='utf-8'), fixed_code)
+            self.assertEqual(git(['rev-parse', 'HEAD'], live_dir), old_origin_main)
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
 
 
 

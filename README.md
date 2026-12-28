@@ -161,6 +161,7 @@ DevDialogue AI includes an optional self-healing engine (`core/self_healing.py`)
 SELF_HEALING_ENABLED=False
 SELF_HEALING_AUTO_COMMIT=False
 SELF_HEALING_AUTO_PUSH=False
+SELF_HEALING_BASE_BRANCH=main
 SELF_HEALING_PUSH_BRANCH=main
 SELF_HEALING_TEST_TIMEOUT=600
 ```

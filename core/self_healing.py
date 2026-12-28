@@ -562,12 +562,13 @@ class SelfHealingEngine:
             with open(target_file, 'r', encoding='utf-8') as f:
                 original_code = f.read()
 
+            base_branch = (getattr(settings, 'SELF_HEALING_BASE_BRANCH', 'main') or 'main').strip()
             push_branch = (getattr(settings, 'SELF_HEALING_PUSH_BRANCH', 'main') or 'main').strip()
             auto_push = bool(getattr(settings, 'SELF_HEALING_AUTO_PUSH', False))
             auto_commit = bool(getattr(settings, 'SELF_HEALING_AUTO_COMMIT', False))
-            origin_ref = f"origin/{push_branch}"
+            origin_ref = f"origin/{base_branch}"
 
-            # 2. Fetch origin and prepare isolated temporary worktree outside BASE_DIR
+            # 2. Fetch origin and prepare isolated temporary worktree from origin/<base_branch>
             cls.update_state("diagnosing", "worktree_setup", f"Fetching origin and creating isolated worktree for {origin_ref}...")
             fetch_res = cls._run_git(['fetch', 'origin'], cwd=repo_root)
             origin_available = False
@@ -718,12 +719,19 @@ class SelfHealingEngine:
                     logger.warning("[SELF-HEALING PUSH BLOCKED] %s", skip_push_reason)
 
             if can_push:
-                cls.update_state("reloading", "git_version_control", f"Committing and pushing verified patch to origin/{push_branch}...")
+                if push_branch != base_branch:
+                    date_str = timezone.now().strftime('%Y%m%d')
+                    inc_id = incident_obj.id if (incident_obj and getattr(incident_obj, 'id', None)) else int(time.time())
+                    target_push_branch = f"{push_branch}/{date_str}-{inc_id}"
+                else:
+                    target_push_branch = push_branch
+                cls.update_state("reloading", "git_version_control", f"Committing and pushing verified patch to origin/{target_push_branch}...")
                 git_commit_hash, git_pushed = cls._commit_and_push_in_worktree(
                     worktree_dir=worktree_dir,
                     relative_file=relative_file,
                     commit_msg=commit_msg,
-                    push_branch=push_branch,
+                    push_branch=target_push_branch,
+                    base_branch=base_branch,
                 )
 
             # 5. Persist final incident status, commit hash, and git_pushed BEFORE updating the live file
@@ -739,10 +747,11 @@ class SelfHealingEngine:
                 except Exception as db_err:
                     logger.warning("[SELF-HEALING] Failed to save final incident metadata before live update: %s", db_err)
 
-            # 6. Update live code LAST (fast-forward merge if clean & on push_branch, otherwise atomic file write)
+            # 6. Update live code LAST (fast-forward merge only when pushed directly to base_branch
+            # and live repo is clean on that branch; otherwise atomic file write)
             cls.update_state("reloading", "apply_live_fix", f"Applying verified fix to {relative_file}...")
             applied_via_ff = False
-            if git_pushed:
+            if git_pushed and push_branch == base_branch:
                 status_proc = cls._run_git(['status', '--porcelain'], cwd=repo_root)
                 branch_proc = cls._run_git(['rev-parse', '--abbrev-ref', 'HEAD'], cwd=repo_root)
                 live_clean = (status_proc.returncode == 0 and not status_proc.stdout.strip())
@@ -1146,16 +1155,18 @@ class SelfHealingEngine:
         relative_file: str,
         commit_msg: str,
         push_branch: str,
+        base_branch: Optional[str] = None,
     ) -> Tuple[str, bool]:
         """
-        Commits ONLY the repaired file in the worktree and pushes HEAD:<push_branch>
+        Commits ONLY the repaired file in the worktree and pushes HEAD:refs/heads/<push_branch>
         to origin with GIT_TERMINAL_PROMPT=0 and a 60s timeout.
         If push is rejected because origin moved, fetches, rebases, reruns the full
         test suite, and retries the push once (never uses --force).
         """
         commit_hash = ""
         pushed = False
-        origin_ref = f"origin/{push_branch}"
+        rebase_target = f"origin/{push_branch}"
+        fallback_rebase = f"origin/{base_branch}" if base_branch else rebase_target
 
         add_res = cls._run_git(['add', '--', relative_file], cwd=worktree_dir)
         if add_res.returncode != 0:
@@ -1170,7 +1181,8 @@ class SelfHealingEngine:
         hash_res = cls._run_git(['rev-parse', 'HEAD'], cwd=worktree_dir)
         commit_hash = hash_res.stdout.strip() if hash_res.returncode == 0 else ""
 
-        push_res = cls._run_git(['push', 'origin', f"HEAD:{push_branch}"], cwd=worktree_dir)
+        push_refspec = f"HEAD:refs/heads/{push_branch}"
+        push_res = cls._run_git(['push', 'origin', push_refspec], cwd=worktree_dir)
         if push_res.returncode == 0:
             logger.info("[SELF-HEALING GIT] Pushed %s to origin/%s.", commit_hash[:7], push_branch)
             return commit_hash, True
@@ -1187,9 +1199,11 @@ class SelfHealingEngine:
             logger.error("[SELF-HEALING GIT] Retry fetch failed: %s", (fetch_res.stderr or fetch_res.stdout).strip())
             return commit_hash, False
 
-        rebase_res = cls._run_git(['rebase', origin_ref], cwd=worktree_dir)
+        verify_target = cls._run_git(['rev-parse', '--verify', rebase_target], cwd=worktree_dir)
+        actual_rebase_ref = rebase_target if verify_target.returncode == 0 else fallback_rebase
+        rebase_res = cls._run_git(['rebase', actual_rebase_ref], cwd=worktree_dir)
         if rebase_res.returncode != 0:
-            logger.error("[SELF-HEALING GIT] Rebase onto %s failed; aborting rebase.", origin_ref)
+            logger.error("[SELF-HEALING GIT] Rebase onto %s failed; aborting rebase.", actual_rebase_ref)
             cls._run_git(['rebase', '--abort'], cwd=worktree_dir)
             return commit_hash, False
 
@@ -1202,7 +1216,7 @@ class SelfHealingEngine:
         if hash_res2.returncode == 0:
             commit_hash = hash_res2.stdout.strip()
 
-        retry_push = cls._run_git(['push', 'origin', f"HEAD:{push_branch}"], cwd=worktree_dir)
+        retry_push = cls._run_git(['push', 'origin', push_refspec], cwd=worktree_dir)
         if retry_push.returncode == 0:
             logger.info("[SELF-HEALING GIT] Retry push succeeded (%s -> origin/%s).", commit_hash[:7], push_branch)
             pushed = True

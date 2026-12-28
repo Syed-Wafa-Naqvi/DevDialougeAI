@@ -239,6 +239,7 @@ DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.environ.get('DATA_UPLOAD_MAX_MEMORY_SIZE', 
 SELF_HEALING_ENABLED = os.environ.get('SELF_HEALING_ENABLED', 'False').lower() in ('true', '1', 't')
 SELF_HEALING_AUTO_COMMIT = os.environ.get('SELF_HEALING_AUTO_COMMIT', 'False').lower() in ('true', '1', 't')
 SELF_HEALING_AUTO_PUSH = os.environ.get('SELF_HEALING_AUTO_PUSH', 'False').lower() in ('true', '1', 't')
+SELF_HEALING_BASE_BRANCH = os.environ.get('SELF_HEALING_BASE_BRANCH', 'main').strip() or 'main'
 SELF_HEALING_PUSH_BRANCH = os.environ.get('SELF_HEALING_PUSH_BRANCH', 'main').strip() or 'main'
 SELF_HEALING_TEST_TIMEOUT = int(os.environ.get('SELF_HEALING_TEST_TIMEOUT', 600))
 
