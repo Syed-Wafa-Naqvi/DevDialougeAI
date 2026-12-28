@@ -1602,6 +1602,130 @@ class ChatTestCase(TestCase):
         _ = b"".join(resp_regen.streaming_content)
         self.assertEqual(Job.objects.filter(session=sess_regen).count(), 1)
 
+    def test_issue_13_mode2_cancel_during_module_via_both_apis(self):
+        """Regression test (#13): cancelling a File-by-File module job via either cancel API stops saving the file and marks job/session cancelled."""
+        from chat.models import Job, ProjectPlan
+        from chat.views import _run_mode2_worker
+        from generator.jobs import JobExecutionEngine
+
+        for cancel_via in ('job', 'session'):
+            sess = Session.objects.create(
+                user=self.user,
+                mode='mode2',
+                status='generating',
+                summary_text='### Project Requirements Summary\nSimple Todo App',
+            )
+            ProjectPlan.objects.create(
+                session=sess,
+                plan_data={'files': ['app/models.py', 'app/views.py']},
+                generation_order=['app/models.py', 'app/views.py'],
+            )
+            ProjectFile.objects.create(
+                session=sess,
+                path='app/models.py',
+                content='class Todo:\n    pass\n',
+                status='generated',
+            )
+            job = JobExecutionEngine.create_job(session=sess, user=self.user, job_type='module')
+
+            def fake_generate_module(*args, **kwargs):
+                if cancel_via == 'job':
+                    r = self.client.post(f'/api/jobs/{job.id}/cancel/')
+                else:
+                    r = self.client.post(f'/api/session/{sess.id}/cancel/')
+                self.assertEqual(r.status_code, 200)
+                return 'def list_todos():\n    return []\n'
+
+            with patch('generator.code_builder.CodeBuilder.generate_code_for_module', side_effect=fake_generate_module):
+                _run_mode2_worker(job.id, 'mock', 'next_module', save_message=True)
+
+            job.refresh_from_db()
+            sess.refresh_from_db()
+            self.assertEqual(job.status, 'cancelled', f"Expected cancelled job via {cancel_via} API")
+            self.assertTrue(job.cancel_requested)
+            self.assertEqual(sess.status, 'srs_ready', f"Expected session moved to srs_ready via {cancel_via} API")
+            self.assertFalse(
+                ProjectFile.objects.filter(session=sess, path='app/views.py').exists(),
+                f"Cancelled module app/views.py must not be saved ({cancel_via} API)",
+            )
+            self.assertEqual(ProjectFile.objects.filter(session=sess).count(), 1)
+            last_msg = sess.messages.filter(role='assistant').order_by('-id').first()
+            self.assertIsNotNone(last_msg)
+            self.assertIn('Generation cancelled. 1 file was saved.', last_msg.content)
+
+        # Also verify cancellation requested before module generation starts skips CodeBuilder completely
+        sess_pre = Session.objects.create(
+            user=self.user,
+            mode='mode2',
+            status='generating',
+            summary_text='### Project Requirements Summary\nSimple Todo App',
+        )
+        ProjectPlan.objects.create(
+            session=sess_pre,
+            plan_data={'files': ['app/models.py']},
+            generation_order=['app/models.py'],
+        )
+        job_pre = JobExecutionEngine.create_job(session=sess_pre, user=self.user, job_type='module')
+        job_pre.cancel_requested = True
+        job_pre.save(update_fields=['cancel_requested'])
+
+        with patch('generator.code_builder.CodeBuilder.generate_code_for_module') as mock_gen:
+            _run_mode2_worker(job_pre.id, 'mock', 'next_module', save_message=True)
+            mock_gen.assert_not_called()
+
+        job_pre.refresh_from_db()
+        sess_pre.refresh_from_db()
+        self.assertEqual(job_pre.status, 'cancelled')
+        self.assertEqual(sess_pre.status, 'srs_ready')
+        self.assertEqual(ProjectFile.objects.filter(session=sess_pre).count(), 0)
+
+    def test_issue_13_mode2_cancel_during_final_verification_via_both_apis(self):
+        """Regression test (#13): cancelling File-by-File final verification via either cancel API cancels run_repair_loop and marks job/session cancelled."""
+        from chat.models import Job, ProjectPlan
+        from chat.views import _run_mode2_worker
+        from generator.jobs import JobExecutionEngine
+
+        for cancel_via in ('job', 'session'):
+            sess = Session.objects.create(
+                user=self.user,
+                mode='mode2',
+                status='generating',
+                summary_text='### Project Requirements Summary\nSimple Todo App',
+            )
+            ProjectPlan.objects.create(
+                session=sess,
+                plan_data={'files': ['app/broken.py']},
+                generation_order=['app/broken.py'],
+            )
+            ProjectFile.objects.create(
+                session=sess,
+                path='app/broken.py',
+                content='def broken(:\n    pass\n',
+                status='generated',
+            )
+            job = JobExecutionEngine.create_job(session=sess, user=self.user, job_type='module')
+
+            def fake_repair_llm(*args, **kwargs):
+                if cancel_via == 'job':
+                    r = self.client.post(f'/api/jobs/{job.id}/cancel/')
+                else:
+                    r = self.client.post(f'/api/session/{sess.id}/cancel/')
+                self.assertEqual(r.status_code, 200)
+                return '{"summary": "none", "operations": []}'
+
+            with patch('generator.repair.LLMRouter.generate', side_effect=fake_repair_llm):
+                _run_mode2_worker(job.id, 'mock', 'complete', save_message=True)
+
+            job.refresh_from_db()
+            sess.refresh_from_db()
+            self.assertEqual(job.status, 'cancelled', f"Expected cancelled verification job via {cancel_via} API")
+            self.assertTrue(job.cancel_requested)
+            self.assertEqual(sess.status, 'srs_ready', f"Expected session moved to srs_ready via {cancel_via} API")
+            last_msg = sess.messages.filter(role='assistant').order_by('-id').first()
+            self.assertIsNotNone(last_msg)
+            self.assertIn('Generation cancelled.', last_msg.content)
+            self.assertNotIn('Incremental Generation Complete', last_msg.content)
+
 
 class SelfHealingEngineTestCase(TestCase):
     """Unit and integration test suite for DevDialogue AI Autonomous Self-Healing Engine."""

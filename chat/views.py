@@ -562,7 +562,14 @@ def _handle_post_generation_qa(session, user_content, summary, provider_name, us
     return LLMRouter.generate(prompt=post_prompt, system_prompt=post_system, provider_name=provider_name, purpose='chat', session=session, user=user)
 
 
-def _complete_incremental_project(session, plan_obj, provider_name):
+def _is_job_cancelled(job) -> bool:
+    if job is None:
+        return False
+    job.refresh_from_db(fields=['cancel_requested', 'status'])
+    return bool(job.cancel_requested or job.status == 'cancelled')
+
+
+def _complete_incremental_project(session, plan_obj, provider_name, job=None):
     from generator.repair import CodeRepairEngine
     from chat.state_machine import SessionStateMachine
 
@@ -572,8 +579,11 @@ def _complete_incremental_project(session, plan_obj, provider_name):
         files_dict=all_files_dict,
         plan_data=plan_obj.plan_data if plan_obj else None,
         max_attempts=3,
-        provider_name=provider_name
+        provider_name=provider_name,
+        job=job,
     )
+    if repair_res.get('status') == 'cancelled' or _is_job_cancelled(job):
+        return None
     if repair_res.get('status') in ('verified', 'verified_with_warnings'):
         SessionStateMachine.transition_to(session, 'ready')
     else:
@@ -586,7 +596,7 @@ def _complete_incremental_project(session, plan_obj, provider_name):
     )
 
 
-def _generate_next_module(session, user, provider_name, summary=None, modules=None, existing_files=None):
+def _generate_next_module(session, user, provider_name, summary=None, modules=None, existing_files=None, job=None):
     from chat.state_machine import SessionStateMachine
     from generator.planner import PlanGenerator
 
@@ -623,6 +633,9 @@ def _generate_next_module(session, user, provider_name, summary=None, modules=No
     module_num = len(modules) - len(remaining) + 1
     existing_files_dict = {pf.path: pf.content for pf in existing_files}
 
+    if _is_job_cancelled(job):
+        return None, module_num, len(modules), None
+
     code = CodeBuilder.generate_code_for_module(
         current_mod,
         summary,
@@ -632,6 +645,10 @@ def _generate_next_module(session, user, provider_name, summary=None, modules=No
         session=session,
         user=user
     )
+
+    if _is_job_cancelled(job):
+        return None, module_num, len(modules), None
+
     ProjectFile.objects.create(session=session, path=current_mod, content=code, status='generated')
 
     if session.status != 'generating':
@@ -718,20 +735,52 @@ def _run_mode2_worker(job_id, provider_name, task, save_message=True):
     from django.db import connection
     from django.utils import timezone
     from chat.models import Job
+    from generator.jobs import JobExecutionEngine
     job = None
     try:
         job = Job.objects.select_related('session', 'user').get(id=job_id)
+        session = job.session
+
+        def _finalize_cancelled(reason: str):
+            JobExecutionEngine.mark_job_cancelled(job, reason)
+            session.refresh_from_db()
+            cancel_msg = _format_job_completion_message(job, session)
+            job.result_summary = cancel_msg
+            job.save(update_fields=['result_summary'])
+            if save_message:
+                Message.objects.create(session=session, role='assistant', content=cancel_msg)
+
+        if _is_job_cancelled(job):
+            _finalize_cancelled("Job cancelled before execution.")
+            return
+
         job.status = 'running'
         job.updated_at = timezone.now()
         job.save(update_fields=['status', 'updated_at'])
-        session = job.session
+
         if task == 'complete':
             job.log_event('info', 'Verifying and repairing the completed project...')
             plan_obj = session.plans.first()
-            msg_text = _complete_incremental_project(session, plan_obj, provider_name)
+            msg_text = _complete_incremental_project(session, plan_obj, provider_name, job=job)
         else:
             job.log_event('info', 'Generating the next module...')
-            _, _, _, msg_text = _generate_next_module(session=session, user=job.user, provider_name=provider_name, summary=session.summary_text or None)
+            _, _, _, msg_text = _generate_next_module(
+                session=session,
+                user=job.user,
+                provider_name=provider_name,
+                summary=session.summary_text or None,
+                job=job,
+            )
+
+        if msg_text is None or _is_job_cancelled(job):
+            reason = (
+                "Project verification cancelled by user."
+                if task == 'complete'
+                else "Module generation cancelled by user."
+            )
+            _finalize_cancelled(reason)
+            return
+
         if save_message:
             Message.objects.create(session=session, role='assistant', content=msg_text)
         job.result_summary = msg_text
