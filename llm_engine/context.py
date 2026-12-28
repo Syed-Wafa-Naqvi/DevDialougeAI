@@ -4,16 +4,13 @@ from llm_engine.prompt_templates import PromptTemplates
 class ContextBuilder:
     MODEL_CONTEXT_BUDGETS = {
         'default': 8000,
-        'gemini-2.5-flash-lite': 32000,
-        'gemini-3-flash-preview': 32000,
+        'gemini-3.5-flash-lite': 32000,
         'gemini-3.8-flash': 32000,
-        'gemini-2.0-flash': 16000,
-        'gemini-1.5-pro': 32000,
-        'gpt-4o': 16000,
-        'gpt-4o-mini': 8000,
+        'gemini-2.5-flash-lite': 32000,
+        'gpt-6-luna': 32000,
         'claude-sonnet-5-5': 32000,
-        'claude-3-5-sonnet-20241022': 16000,
-        'claude-3-5-sonnet-latest': 16000,
+        'deepseek-flash': 32000,
+        'deepseek-v4-pro': 32000,
         'qwen-2.5-coder': 8000,
         'llama-3.3-70b': 8000,
     }

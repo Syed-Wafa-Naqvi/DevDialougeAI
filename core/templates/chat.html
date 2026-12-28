@@ -926,10 +926,10 @@
                                     <div class="toggle-chips-container">
                                         <select id="provider-selector" class="toggle-chip" onchange="handleProviderChange(this)" style="background: var(--surface); border: 1px solid var(--border); color: var(--ink); padding: 4px 8px; border-radius: 6px; font-size: 0.8rem; cursor: pointer;">
                                             {% if not available_providers or 'auto' in available_providers %}<option value="auto" selected style="background: var(--surface); color: var(--ink);">Auto (Recommended)</option>{% endif %}
-                                            {% if 'gemini' in available_providers %}<option value="gemini" style="background: var(--surface); color: var(--ink);">Google Gemini</option>{% endif %}
-                                            {% if 'openai' in available_providers %}<option value="openai" style="background: var(--surface); color: var(--ink);">OpenAI (GPT-4o)</option>{% endif %}
+                                            {% if 'gemini' in available_providers %}<option value="gemini" style="background: var(--surface); color: var(--ink);">Google Gemini (3.5 Flash Lite)</option>{% endif %}
+                                            {% if 'openai' in available_providers %}<option value="openai" style="background: var(--surface); color: var(--ink);">OpenAI (GPT-6 Luna)</option>{% endif %}
                                             {% if 'claude' in available_providers %}<option value="claude" style="background: var(--surface); color: var(--ink);">Claude Sonnet 5.5</option>{% endif %}
-                                            {% if 'deepseek' in available_providers %}<option value="deepseek" style="background: var(--surface); color: var(--ink);">DeepSeek Coder</option>{% endif %}
+                                            {% if 'deepseek' in available_providers %}<option value="deepseek" style="background: var(--surface); color: var(--ink);">DeepSeek (V4 Pro / Flash)</option>{% endif %}
                                             {% if not available_providers or 'free' in available_providers %}<option value="free" style="background: var(--surface); color: var(--ink);">Free Keyless AI</option>{% endif %}
                                         </select>
                                     </div>

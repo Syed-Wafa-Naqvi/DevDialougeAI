@@ -439,7 +439,9 @@ class DocumentProcessor:
             "Provide the extracted details in clear, structured Markdown."
         )
 
-        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent"
+        from django.conf import settings
+        vision_model = getattr(settings, 'GEMINI_FAST_MODEL', 'gemini-3.5-flash-lite')
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{vision_model}:generateContent"
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": api_key

@@ -2,12 +2,14 @@ import os
 import json
 import urllib.request
 import urllib.error
+from django.conf import settings
 from llm_engine.providers.base import BaseLLMProvider
 
 class ClaudeProvider(BaseLLMProvider):
-    def __init__(self, api_key: str = None, model: str = "claude-sonnet-5-5"):
+    def __init__(self, api_key: str = None, model: str = None):
         resolved_key = api_key or os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('CLAUDE_API_KEY')
-        super().__init__(api_key=resolved_key, model=model)
+        default_model = getattr(settings, 'ANTHROPIC_MODEL', 'claude-sonnet-5-5')
+        super().__init__(api_key=resolved_key, model=model or default_model)
 
     def is_available(self) -> bool:
         return bool(self.api_key and self.api_key.strip())

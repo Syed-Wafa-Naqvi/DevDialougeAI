@@ -2,11 +2,13 @@ import json
 import time
 import urllib.request
 import urllib.error
+from django.conf import settings
 from llm_engine.providers.base import BaseLLMProvider
 
 class GeminiProvider(BaseLLMProvider):
-    def __init__(self, api_key: str = None, model: str = "gemini-flash-lite-latest"):
-        super().__init__(api_key=api_key, model=model)
+    def __init__(self, api_key: str = None, model: str = None):
+        default_model = getattr(settings, 'GEMINI_FAST_MODEL', 'gemini-3.5-flash-lite')
+        super().__init__(api_key=api_key, model=model or default_model)
 
     def is_available(self) -> bool:
         return bool(self.api_key and self.api_key.strip())
@@ -43,7 +45,11 @@ class GeminiProvider(BaseLLMProvider):
         if not self.is_available():
             raise ValueError("Google Gemini API key is missing.")
 
-        models_to_try = [self.model, "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview"]
+        models_to_try = [
+            self.model,
+            getattr(settings, 'GEMINI_FAST_MODEL', 'gemini-3.5-flash-lite'),
+            getattr(settings, 'GEMINI_STRONG_MODEL', 'gemini-3.8-flash'),
+        ]
         models_to_try = list(dict.fromkeys([m for m in models_to_try if m]))
 
 

@@ -233,3 +233,48 @@ class APIKeysAndProviderSelectionTestCase(TestCase):
         self.assertEqual(extracted, "Extracted UI")
         req = mock_open.call_args.args[0]
         self.assertEqual(req.get_header('X-goog-api-key'), 'user-vision-gemini-key')
+
+    def test_issue_22_centralized_current_model_names_and_optional_temperature(self):
+        """Regression test (#22): retired model names replaced via centralized settings; OpenAI/DeepSeek omit temperature unless explicitly set."""
+        from django.conf import settings
+        from llm_engine.providers.gemini_provider import GeminiProvider
+        from llm_engine.providers.openai_provider import OpenAIProvider
+        from llm_engine.providers.deepseek_provider import DeepSeekProvider
+
+        # 1. Centralized model settings exist and use current non-retired model IDs
+        self.assertEqual(getattr(settings, 'GEMINI_FAST_MODEL', None), 'gemini-3.5-flash-lite')
+        self.assertEqual(getattr(settings, 'GEMINI_STRONG_MODEL', None), 'gemini-3.8-flash')
+        self.assertEqual(getattr(settings, 'OPENAI_MODEL', None), 'gpt-6-luna')
+        self.assertEqual(getattr(settings, 'DEEPSEEK_FAST_MODEL', None), 'deepseek-flash')
+        self.assertEqual(getattr(settings, 'DEEPSEEK_STRONG_MODEL', None), 'deepseek-v4-pro')
+        self.assertEqual(settings.DEFAULT_CHAT_MODEL, 'gemini-3.5-flash-lite')
+
+        # 2. No retired model names remain in LLM_PURPOSE_ROUTING
+        retired = {'gpt-4o', 'gpt-4o-mini', 'deepseek-chat', 'deepseek-coder', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'}
+        for purpose, entries in settings.LLM_PURPOSE_ROUTING.items():
+            for _prov, model_id in entries:
+                self.assertNotIn(model_id, retired, f"Retired model {model_id} still in LLM_PURPOSE_ROUTING[{purpose}]")
+
+        # 3. Provider defaults use the centralized current model IDs
+        self.assertEqual(GeminiProvider(api_key='k').model, 'gemini-3.5-flash-lite')
+        self.assertEqual(OpenAIProvider(api_key='k').model, 'gpt-6-luna')
+        self.assertEqual(DeepSeekProvider(api_key='k').model, 'deepseek-flash')
+
+        # 4. OpenAI and DeepSeek send temperature ONLY when explicitly set
+        for provider_cls in (OpenAIProvider, DeepSeekProvider):
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps({
+                "choices": [{"message": {"content": "ok"}}]
+            }).encode('utf-8')
+            mock_resp.__enter__.return_value = mock_resp
+            mock_resp.__exit__.return_value = False
+
+            with patch('urllib.request.urlopen', return_value=mock_resp) as mock_open:
+                p = provider_cls(api_key='test-key')
+                p.generate_completion('hello')
+                sent_default = json.loads(mock_open.call_args.args[0].data.decode('utf-8'))
+                self.assertNotIn('temperature', sent_default, f"{provider_cls.__name__} must omit temperature by default")
+
+                p.generate_completion('hello', temperature=0.3)
+                sent_explicit = json.loads(mock_open.call_args.args[0].data.decode('utf-8'))
+                self.assertEqual(sent_explicit.get('temperature'), 0.3)

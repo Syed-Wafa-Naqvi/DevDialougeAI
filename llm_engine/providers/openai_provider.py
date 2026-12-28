@@ -1,16 +1,18 @@
 import json
 import urllib.request
 import urllib.error
+from django.conf import settings
 from llm_engine.providers.base import BaseLLMProvider
 
 class OpenAIProvider(BaseLLMProvider):
-    def __init__(self, api_key: str = None, model: str = "gpt-4o-mini"):
-        super().__init__(api_key=api_key, model=model)
+    def __init__(self, api_key: str = None, model: str = None):
+        default_model = getattr(settings, 'OPENAI_MODEL', 'gpt-6-luna')
+        super().__init__(api_key=api_key, model=model or default_model)
 
     def is_available(self) -> bool:
         return bool(self.api_key and self.api_key.strip())
 
-    def generate_completion(self, prompt: str, system_prompt: str = None, temperature: float = 0.7) -> str:
+    def generate_completion(self, prompt: str, system_prompt: str = None, temperature: float = None) -> str:
         if not self.is_available():
             raise ValueError("OpenAI API key is missing.")
 
@@ -28,8 +30,9 @@ class OpenAIProvider(BaseLLMProvider):
         payload = {
             "model": self.model,
             "messages": messages,
-            "temperature": temperature
         }
+        if temperature is not None:
+            payload["temperature"] = temperature
 
         req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
         try:

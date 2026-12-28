@@ -199,15 +199,36 @@ DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'no-reply@devdialogue.
 USE_MOCK_LLM = IS_TESTING or (os.environ.get('USE_MOCK_LLM', 'False') == 'True')
 LLM_LOG_BODIES = os.environ.get('LLM_LOG_BODIES', 'False') == 'True'
 
+# Centralized AI Model IDs (overridable via environment variables)
+GEMINI_FAST_MODEL = os.environ.get('GEMINI_FAST_MODEL', 'gemini-3.5-flash-lite')
+GEMINI_STRONG_MODEL = os.environ.get('GEMINI_STRONG_MODEL', 'gemini-3.8-flash')
+OPENAI_MODEL = os.environ.get('OPENAI_MODEL', 'gpt-6-luna')
+ANTHROPIC_MODEL = os.environ.get('ANTHROPIC_MODEL', 'claude-sonnet-5-5')
+DEEPSEEK_FAST_MODEL = os.environ.get('DEEPSEEK_FAST_MODEL', 'deepseek-flash')
+DEEPSEEK_STRONG_MODEL = os.environ.get('DEEPSEEK_STRONG_MODEL', 'deepseek-v4-pro')
+FREE_CHAT_MODEL = os.environ.get('FREE_CHAT_MODEL', 'llama-3.3-70b')
+FREE_CODE_MODEL = os.environ.get('FREE_CODE_MODEL', 'qwen-2.5-coder')
+
+LLM_MODELS = {
+    'gemini_fast': GEMINI_FAST_MODEL,
+    'gemini_strong': GEMINI_STRONG_MODEL,
+    'openai': OPENAI_MODEL,
+    'claude': ANTHROPIC_MODEL,
+    'deepseek_fast': DEEPSEEK_FAST_MODEL,
+    'deepseek_strong': DEEPSEEK_STRONG_MODEL,
+    'free_chat': FREE_CHAT_MODEL,
+    'free_code': FREE_CODE_MODEL,
+}
+
 LLM_PURPOSE_ROUTING = {
-    'chat': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o-mini'), ('free', 'llama-3.3-70b')],
-    'completeness': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o-mini'), ('free', 'llama-3.3-70b')],
-    'srs': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o'), ('free', 'llama-3.3-70b')],
-    'plan': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o'), ('claude', 'claude-sonnet-5-5'), ('deepseek', 'deepseek-chat'), ('free', 'qwen-2.5-coder')],
-    'codegen': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o'), ('claude', 'claude-sonnet-5-5'), ('deepseek', 'deepseek-chat'), ('free', 'qwen-2.5-coder')],
-    'repair': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o'), ('claude', 'claude-sonnet-5-5'), ('deepseek', 'deepseek-chat'), ('free', 'qwen-2.5-coder')],
-    'self_healing': [('claude', 'claude-sonnet-5-5'), ('openai', 'gpt-4o'), ('deepseek', 'deepseek-coder'), ('gemini', 'gemini-2.5-flash-lite'), ('free', 'qwen-2.5-coder')],
-    'summary': [('gemini', 'gemini-2.5-flash-lite'), ('openai', 'gpt-4o-mini'), ('free', 'llama-3.3-70b')],
+    'chat': [('gemini', GEMINI_FAST_MODEL), ('openai', OPENAI_MODEL), ('deepseek', DEEPSEEK_FAST_MODEL), ('free', FREE_CHAT_MODEL)],
+    'completeness': [('gemini', GEMINI_FAST_MODEL), ('openai', OPENAI_MODEL), ('deepseek', DEEPSEEK_FAST_MODEL), ('free', FREE_CHAT_MODEL)],
+    'srs': [('gemini', GEMINI_STRONG_MODEL), ('openai', OPENAI_MODEL), ('deepseek', DEEPSEEK_STRONG_MODEL), ('free', FREE_CHAT_MODEL)],
+    'plan': [('gemini', GEMINI_STRONG_MODEL), ('openai', OPENAI_MODEL), ('claude', ANTHROPIC_MODEL), ('deepseek', DEEPSEEK_STRONG_MODEL), ('free', FREE_CODE_MODEL)],
+    'codegen': [('gemini', GEMINI_STRONG_MODEL), ('openai', OPENAI_MODEL), ('claude', ANTHROPIC_MODEL), ('deepseek', DEEPSEEK_STRONG_MODEL), ('free', FREE_CODE_MODEL)],
+    'repair': [('gemini', GEMINI_STRONG_MODEL), ('openai', OPENAI_MODEL), ('claude', ANTHROPIC_MODEL), ('deepseek', DEEPSEEK_STRONG_MODEL), ('free', FREE_CODE_MODEL)],
+    'self_healing': [('claude', ANTHROPIC_MODEL), ('openai', OPENAI_MODEL), ('deepseek', DEEPSEEK_STRONG_MODEL), ('gemini', GEMINI_STRONG_MODEL), ('free', FREE_CODE_MODEL)],
+    'summary': [('gemini', GEMINI_FAST_MODEL), ('openai', OPENAI_MODEL), ('deepseek', DEEPSEEK_FAST_MODEL), ('free', FREE_CHAT_MODEL)],
 }
 
 TRUST_PROXY_HEADERS = os.environ.get('TRUST_PROXY_HEADERS', 'False').lower() in ('true', '1', 't')
@@ -218,7 +239,7 @@ raw_csrf_trusted_origins = os.environ.get('CSRF_TRUSTED_ORIGINS', '')
 CSRF_TRUSTED_ORIGINS = [o.strip() for o in raw_csrf_trusted_origins.split(',') if o.strip()]
 
 DEFAULT_AI_PROVIDER = os.environ.get('DEFAULT_AI_PROVIDER', 'auto')
-DEFAULT_CHAT_MODEL = os.environ.get('DEFAULT_CHAT_MODEL', 'gemini-2.5-flash-lite')
+DEFAULT_CHAT_MODEL = os.environ.get('DEFAULT_CHAT_MODEL', GEMINI_FAST_MODEL)
 COMPLETENESS_THRESHOLD = int(os.environ.get('COMPLETENESS_THRESHOLD', 70))
 
 # Phase 7 — Lite Runtime Checks Settings

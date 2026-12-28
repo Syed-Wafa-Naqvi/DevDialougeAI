@@ -1392,10 +1392,13 @@ class ChatTestCase(TestCase):
         welcome_resp = self.client.get('/welcome/')
         self.assertEqual(welcome_resp.status_code, 200)
         welcome_html = welcome_resp.content.decode('utf-8')
-        self.assertIn('Gemini 2.5 Flash Lite', welcome_html)
+        self.assertIn('Gemini 3.5 Flash Lite', welcome_html)
+        self.assertIn('GPT-6 Luna', welcome_html)
         self.assertIn('Claude Sonnet 5.5', welcome_html)
+        self.assertIn('DeepSeek V4 Pro', welcome_html)
         self.assertNotIn('Gemini 2.0 Flash', welcome_html)
         self.assertNotIn('Claude 3.5 Sonnet', welcome_html)
+        self.assertNotIn('GPT-4o', welcome_html)
 
         # 4. exporter/harness_agent.py compiles with zero SyntaxWarning
         harness_src = (Path(settings.BASE_DIR) / 'exporter' / 'harness_agent.py').read_text(encoding='utf-8')
