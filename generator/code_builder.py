@@ -137,11 +137,23 @@ class CodeBuilder:
     }
 
     @classmethod
+    def _is_valid_python(cls, code: str) -> bool:
+        try:
+            ast.parse(code)
+            return True
+        except SyntaxError:
+            return False
+
+    @classmethod
     def _extract_code_from_response(cls, raw_code: str, module_name: str) -> str:
         """
         Extracts clean file content from an LLM response:
         - For .md files: never extract inner code blocks; only strip a fence wrapping the entire response.
-        - For other files: if fenced blocks exist, select only one block (prefer language matching
+        - For .py files: if the whole response already passes ast.parse, return it unchanged.
+        - If the response starts with an unindented fence and its last line is a matching unindented
+          closing fence, try the content between them first (for .py files, accept if ast.parse succeeds;
+          for other files, accept if there are no unindented inner fences).
+        - Otherwise, extract unindented fenced blocks and select only one (prefer language matching
           the file extension, otherwise the longest block).
         - If there are no fences, return the text unchanged.
         - If the resulting content is empty, raise ValueError.
@@ -153,28 +165,55 @@ class CodeBuilder:
         if "```" not in raw_code:
             return raw_code
 
+        is_py = module_name.lower().endswith('.py')
+
+        # For .py files, if the whole response already parses as valid Python, return it unchanged.
+        if is_py and cls._is_valid_python(raw_code):
+            return raw_code
+
         # Markdown files: never extract inner blocks; only remove an outer fence wrapping the whole response
         if module_name.lower().endswith('.md'):
-            stripped = raw_code.strip()
-            lines = stripped.splitlines()
+            trimmed = raw_code.strip('\r\n')
+            lines = trimmed.splitlines()
             if len(lines) >= 2:
-                open_match = re.match(r'^(`{3,})([a-zA-Z0-9_+-]*)\s*$', lines[0].strip())
-                if open_match and lines[-1].strip() == open_match.group(1):
+                open_match = re.match(r'^(`{3,})([a-zA-Z0-9_+-]*)[ \t]*$', lines[0])
+                if open_match and re.match(rf'^{re.escape(open_match.group(1))}[ \t]*$', lines[-1]):
                     fence = open_match.group(1)
                     lang = open_match.group(2).lower()
                     if lang in ('md', 'markdown', ''):
                         inner_lines = lines[1:-1]
-                        if len(fence) > 3 or lang in ('md', 'markdown') or sum(1 for ln in inner_lines if ln.strip().startswith('```')) % 2 == 0:
+                        if len(fence) > 3 or lang in ('md', 'markdown') or sum(1 for ln in inner_lines if ln.startswith('```')) % 2 == 0:
                             unwrapped = "\n".join(inner_lines).strip()
                             if not unwrapped:
                                 raise ValueError(f"Generated code for '{module_name}' is empty.")
                             return unwrapped
             return raw_code
 
-        # Non-markdown files: extract fenced blocks and pick only ONE
+        # If the response starts with an unindented fence and ends with a matching unindented closing fence,
+        # try the content between them first so fences inside docstrings/comments do not truncate the file.
+        trimmed = raw_code.strip('\r\n')
+        lines = trimmed.splitlines()
+        if len(lines) >= 2:
+            open_match = re.match(r'^(`{3,})([a-zA-Z0-9_+-]*)[ \t]*$', lines[0])
+            if open_match and re.match(rf'^{re.escape(open_match.group(1))}[ \t]*$', lines[-1]):
+                inner = "\n".join(lines[1:-1]).strip()
+                if not inner:
+                    raise ValueError(f"Generated code for '{module_name}' is empty.")
+                if is_py:
+                    if cls._is_valid_python(inner):
+                        return inner
+                elif not re.search(r'^`{3,}', inner, re.MULTILINE):
+                    return inner
+
+        # Non-markdown files: extract fenced blocks (matching only fences at start of line with no indentation)
+        # and pick only ONE.
         blocks = [
             (m.group(1).lower().strip(), m.group(2).strip())
-            for m in re.finditer(r'```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)```', raw_code, re.DOTALL)
+            for m in re.finditer(
+                r'^`{3,}([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)^`{3,}[ \t]*(?:\r?\n|$)',
+                raw_code,
+                re.DOTALL | re.MULTILINE,
+            )
         ]
 
         non_empty_blocks = [(lang, body) for lang, body in blocks if body]
@@ -188,10 +227,10 @@ class CodeBuilder:
             return chosen
 
         # Fences were present, but no complete non-empty block was found
-        stripped_lines = raw_code.strip().splitlines()
-        if stripped_lines and stripped_lines[0].strip().startswith("```"):
+        stripped_lines = raw_code.strip('\r\n').splitlines()
+        if stripped_lines and stripped_lines[0].startswith("```"):
             stripped_lines = stripped_lines[1:]
-        if stripped_lines and stripped_lines[-1].strip().startswith("```"):
+        if stripped_lines and stripped_lines[-1].startswith("```"):
             stripped_lines = stripped_lines[:-1]
         fallback = "\n".join(stripped_lines).strip()
         if not fallback:

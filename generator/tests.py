@@ -1371,6 +1371,73 @@ class CodeBuilderExtractionTestCase(TestCase):
                 with self.assertRaises(ValueError):
                     CodeBuilder.generate_code_for_module('app.py', 'App')
 
+    def test_issue_14_wrapped_python_with_fenced_docstring_not_cut(self):
+        """Regression test (#14): a Python function wrapped in ```python with ``` inside its docstring must not be cut."""
+        import ast
+        from unittest.mock import patch
+        from generator.code_builder import CodeBuilder
+
+        inner_code = (
+            'def f():\n'
+            '    """\n'
+            '    Example:\n'
+            '    ```python\n'
+            '    f()\n'
+            '    ```\n'
+            '    """\n'
+            '    return 42'
+        )
+        llm_output = f"```python\n{inner_code}\n```"
+        with patch('llm_engine.router.LLMRouter.generate', return_value=llm_output):
+            result = CodeBuilder.generate_code_for_module('app/helpers.py', 'Helpers')
+
+        self.assertEqual(result, inner_code)
+        ast.parse(result)
+
+    def test_issue_14_unwrapped_python_with_fenced_docstring_returned_unchanged(self):
+        """Regression test (#14): a valid Python file with no outer fence and ``` in its docstring must be returned unchanged."""
+        import ast
+        from unittest.mock import patch
+        from generator.code_builder import CodeBuilder
+
+        raw_code = (
+            'def f():\n'
+            '    """\n'
+            '    Usage:\n'
+            '    ```bash\n'
+            '    python helpers.py\n'
+            '    ```\n'
+            '    """\n'
+            '    return 42\n'
+        )
+        with patch('llm_engine.router.LLMRouter.generate', return_value=raw_code):
+            result = CodeBuilder.generate_code_for_module('app/helpers.py', 'Helpers')
+
+        self.assertEqual(result, raw_code)
+        ast.parse(result)
+
+    def test_issue_14_indented_fences_ignored_for_non_python_files(self):
+        """Regression test (#14): indented ``` inside a non-Python file wrapped in an outer fence must not truncate the file."""
+        from unittest.mock import patch
+        from generator.code_builder import CodeBuilder
+
+        inner_js = (
+            '/**\n'
+            ' * Example:\n'
+            ' *   ```js\n'
+            ' *   greet();\n'
+            ' *   ```\n'
+            ' */\n'
+            'export function greet() {\n'
+            '  return "hi";\n'
+            '}'
+        )
+        llm_output = f"```js\n{inner_js}\n```"
+        with patch('llm_engine.router.LLMRouter.generate', return_value=llm_output):
+            result = CodeBuilder.generate_code_for_module('src/greet.js', 'Greet helper')
+
+        self.assertEqual(result, inner_js)
+
 
 
 
