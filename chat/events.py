@@ -349,7 +349,7 @@ def stream_agent_response(
                 version=pf.current_version
             ))
 
-    elif has_summary and is_approval:
+    elif has_summary and is_approval and (not (bool(existing_files) and session.status in ('ready', 'needs_attention', 'completed')) or action == 'generate'):
         yield format_sse(AgentEvent.thinking(
             step_id="step_code_gen",
             title="Planning and Synthesizing Codebase",
@@ -670,7 +670,7 @@ def stream_agent_response(
             f"The updated code and static verification checks are ready in your workspace. You can inspect the changes in the **Verification & Diffs** tab, review the live code in the editor, or download the updated project ZIP package."
         )
 
-    elif is_direct_code_demand:
+    elif is_direct_code_demand and (not (bool(existing_files) and session.status in ('ready', 'needs_attention', 'completed')) or action == 'generate'):
         yield format_sse(AgentEvent.thinking(
             step_id="step_srs",
             title="Synthesizing Software Requirements Specification (SRS)",
@@ -698,7 +698,7 @@ def stream_agent_response(
         else:
             active_job, response_text = _trigger_generation_job(session, user, provider_name, run_async=True)
         
-    elif CompletenessEngine.should_synthesize_summary(history, user_content, provider_name=provider_name, session=session, user=user):
+    elif not (bool(existing_files) and session.status in ('ready', 'needs_attention', 'completed')) and CompletenessEngine.should_synthesize_summary(history, user_content, provider_name=provider_name, session=session, user=user):
         yield format_sse(AgentEvent.thinking(
             step_id="step_srs",
             title="Synthesizing Software Requirements Specification (SRS)",

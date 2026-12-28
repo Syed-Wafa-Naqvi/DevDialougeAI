@@ -48,6 +48,11 @@ _AFFIRMATIVE_OPENER = re.compile(
     re.IGNORECASE,
 )
 
+_QUESTION_OPENER = re.compile(
+    r'^(how|what|why|where|when|which)\b',
+    re.IGNORECASE,
+)
+
 _ASSISTANT_PROCEED_PROMPTS = (
     "proceed",
     "generate the files",
@@ -58,6 +63,14 @@ _ASSISTANT_PROCEED_PROMPTS = (
     "should i proceed",
     "bring this architecture",
 )
+
+
+def is_question_text(user_content: str) -> bool:
+    """Return True when the user's message is a question (ends with '?' or opens with a wh-word)."""
+    text = (user_content or "").strip()
+    if not text:
+        return False
+    return text.endswith("?") or bool(_QUESTION_OPENER.match(text))
 
 
 def detect_generation_approval(
@@ -79,6 +92,10 @@ def detect_generation_approval(
     text = (user_content or "").strip()
     lower = text.lower()
     if not lower:
+        return False, False
+
+    # Questions are never approval or a generation trigger.
+    if is_question_text(text):
         return False, False
 
     # Recognize and strip explicit "don't ask more questions" / "no more questions" /
@@ -104,17 +121,10 @@ def detect_generation_approval(
         elif _AFFIRMATIVE_OPENER.match(lower) and not _CHANGE_VERBS_PATTERN.search(lower):
             is_approval = True
 
-    if not is_direct_code_demand and assist_msgs and not _CHANGE_VERBS_PATTERN.search(lower):
+    if not is_direct_code_demand and is_approval and assist_msgs and not _CHANGE_VERBS_PATTERN.search(lower):
         last_assist_text = (assist_msgs[-1].get('content') or '').lower()
         asked_to_proceed = any(p in last_assist_text for p in _ASSISTANT_PROCEED_PROMPTS)
         if asked_to_proceed:
-            user_words = set(re.findall(r'\b\w+\b', lower))
-            if (
-                is_approval
-                or any(w in user_words for w in ('sure', 'yes', 'yup', 'yeah', 'ok', 'okay', 'proceed', 'build', 'generate'))
-                or 'go ahead' in lower
-            ):
-                is_direct_code_demand = True
-                is_approval = True
+            is_direct_code_demand = True
 
     return is_approval, is_direct_code_demand

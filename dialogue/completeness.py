@@ -105,37 +105,52 @@ class CompletenessEngine:
 
     @classmethod
     def should_synthesize_summary(cls, conversation_history: list, latest_user_msg: str, provider_name: str = None, session=None, user=None) -> bool:
-        msg_lower = latest_user_msg.lower().strip()
-        
+        from chat.approval import detect_generation_approval, is_question_text
+
+        msg_text = (latest_user_msg or "").strip()
+        msg_lower = msg_text.lower()
+        if not msg_lower:
+            return False
+
+        # Questions are never approval or a trigger to synthesize/generate.
+        if is_question_text(msg_text):
+            return False
+
         explicit_patterns = [
-            r'\bgenerate\b', r'\bsummary\b', r'\bsummarize\b', r'\bproceed\b', r'\bready\b',
-            r'\bbuild code\b', r'\bcompile\b', r'\bbuild project\b', r'\bcreate app\b',
-            r"\blet'?s start\b", r'\bcreate project\b', r'\bgenerate project\b',
-            r'\bgenerate now\b', r'\ball files\b', r'\bprovide (me )?all files\b',
-            r'\bgive (me )?(all )?the files\b', r"\bdon'?t ask more questions\b",
-            r'\bno more questions\b', r'\ball files at once\b', r'\bgive (me )?(the )?code\b',
-            r'\bgenerate files\b', r'\bjust code\b', r'\bstop asking questions\b'
+            r'\bsummary\b',
+            r'\bsummarize\b',
+            r'\bbuild\s+(the\s+)?(code|project|app|files)\b',
+            r'\bcompile\b',
+            r'\bcreate\s+(the\s+)?(app|project)\b',
+            r"\blet'?s\s+start\b",
+            r'\bgenerate\s+(the\s+)?(project|code|codebase|files|now|all\s+files)\b',
+            r'\ball\s+files\b',
+            r'\bprovide\s+(me\s+)?all\s+files\b',
+            r'\bgive\s+(me\s+)?(all\s+)?the\s+files\b',
+            r"\bdon'?t\s+ask\s+more\s+questions\b",
+            r'\bno\s+more\s+questions\b',
+            r'\ball\s+files\s+at\s+once\b',
+            r'\bgive\s+(me\s+)?(the\s+)?code\b',
+            r'\bjust\s+code\b',
+            r'\bstop\s+asking\s+questions\b',
         ]
         has_explicit = any(re.search(pat, msg_lower) for pat in explicit_patterns)
-        has_negation = bool(re.search(r'\b(no|not|don\'?t|never|wait|stop|hold|cancel|already)\b', msg_lower))
+        has_negation = bool(re.search(r"\b(no|not|don'?t|do\s+not|never|wait|stop|hold|cancel|yet|already)\b", msg_lower))
 
         if has_explicit and not has_negation:
             user_msgs = [m for m in conversation_history if m.get('role') == 'user']
             if user_msgs:
                 return True
 
-        # Check if the assistant asked whether to proceed or generate files, and user responded affirmatively
-        assist_msgs = [m.get('content', '').lower() for m in conversation_history if m.get('role') == 'assistant']
-        if assist_msgs:
-            last_assist = assist_msgs[-1]
-            asked_to_proceed = any(p in last_assist for p in [
-                "proceed", "generate the files", "generate the complete", "ready to proceed", 
-                "generate your", "shall i generate", "should i proceed", "bring this architecture"
-            ])
-            user_words = set(re.findall(r'\b\w+\b', msg_lower))
-            is_affirmative = any(w in user_words for w in ['sure', 'yes', 'yup', 'yeah', 'ok', 'okay', 'proceed', 'build', 'generate', 'go ahead'])
-            if asked_to_proceed and is_affirmative and not has_negation:
-                return True
+        # Use the shared strict approval / direct-demand classifier (no loose word matching)
+        assist_msgs = [m for m in conversation_history if m.get('role') == 'assistant']
+        is_approval, is_direct_demand = detect_generation_approval(
+            msg_text,
+            action=None,
+            assist_msgs=assist_msgs,
+        )
+        if is_direct_demand or (is_approval and assist_msgs):
+            return True
 
         threshold = getattr(settings, 'COMPLETENESS_THRESHOLD', 70)
         # Fast keyword check first to avoid redundant LLM calls on early interview turns

@@ -1409,6 +1409,199 @@ class ChatTestCase(TestCase):
                 LLMRouter.generate('hello', provider_name='mock')
         self.assertTrue(any('LLMCallLog' in line for line in cm.output))
 
+    def test_issue_12_question_on_finished_project_does_not_regenerate_or_overwrite_files(self):
+        """Regression test (#12): 'How do I build the apk?' on a finished project must not start a job or change files."""
+        from chat.models import Job
+
+        original_code = "void main() {\n  print('original user code');\n}\n"
+
+        for endpoint_kind in ('send', 'stream'):
+            sess = Session.objects.create(
+                user=self.user,
+                mode='mode1',
+                status='ready',
+                summary_text='### Project Requirements Summary\nFlutter Invoice App',
+            )
+            Message.objects.create(session=sess, role='user', content='Build a Flutter app')
+            Message.objects.create(
+                session=sess,
+                role='assistant',
+                content='### Complete Project Codebase Ready\nAll files generated. Let me know how you would like to proceed.',
+            )
+            pf = ProjectFile.objects.create(
+                session=sess,
+                path='lib/main.dart',
+                content=original_code,
+                status='verified',
+                current_version=1,
+            )
+
+            url = f'/api/chat/{sess.id}/{endpoint_kind}/'
+            resp = self.client.post(
+                url,
+                data=json.dumps({'message': 'How do I build the apk?', 'provider': 'mock'}),
+                content_type='application/json',
+            )
+            self.assertEqual(resp.status_code, 200)
+            if endpoint_kind == 'stream':
+                _ = b"".join(resp.streaming_content)
+
+            self.assertEqual(
+                Job.objects.filter(session=sess).count(),
+                0,
+                f"Expected no Job on {endpoint_kind} for 'How do I build the apk?'",
+            )
+            pf.refresh_from_db()
+            self.assertEqual(pf.content, original_code, f"File content changed on {endpoint_kind}")
+            self.assertEqual(pf.current_version, 1, f"File version changed on {endpoint_kind}")
+            sess.refresh_from_db()
+            self.assertEqual(sess.status, 'ready', f"Session status changed on {endpoint_kind}")
+
+    def test_issue_12_interview_feature_message_with_generate_does_not_start_generation(self):
+        """Regression test (#12): 'It should generate PDF invoices for customers' during interview must not start a job or synthesize."""
+        from chat.models import Job
+        from dialogue.completeness import CompletenessEngine
+
+        for endpoint_kind in ('send', 'stream'):
+            sess = Session.objects.create(user=self.user, mode='mode1', status='active')
+            Message.objects.create(session=sess, role='user', content='I want an invoicing app for my small business')
+            Message.objects.create(
+                session=sess,
+                role='assistant',
+                content='Got it. What else should it do before we proceed?',
+            )
+
+            url = f'/api/chat/{sess.id}/{endpoint_kind}/'
+            resp = self.client.post(
+                url,
+                data=json.dumps({
+                    'message': 'It should generate PDF invoices for customers',
+                    'provider': 'mock',
+                }),
+                content_type='application/json',
+            )
+            self.assertEqual(resp.status_code, 200)
+            if endpoint_kind == 'stream':
+                _ = b"".join(resp.streaming_content)
+
+            self.assertEqual(
+                Job.objects.filter(session=sess).count(),
+                0,
+                f"Expected no Job on {endpoint_kind} for interview feature description",
+            )
+            sess.refresh_from_db()
+            self.assertEqual(
+                sess.status,
+                'active',
+                f"Expected session to remain active on {endpoint_kind}, got {sess.status}",
+            )
+
+        history = [
+            {'role': 'user', 'content': 'I want an invoicing app'},
+            {'role': 'assistant', 'content': 'What else should it do before we proceed?'},
+        ]
+        self.assertFalse(
+            CompletenessEngine.should_synthesize_summary(
+                history, 'It should generate PDF invoices for customers', provider_name='mock'
+            )
+        )
+        self.assertFalse(
+            CompletenessEngine.should_synthesize_summary(
+                history, 'How do I build the apk?', provider_name='mock'
+            )
+        )
+
+    def test_issue_12_yes_proceed_works_before_generation_but_finished_stream_requires_action(self):
+        """'yes, proceed' still triggers generation before build; finished stream projects require action='generate'."""
+        from chat.models import Job
+
+        # 1. Before generation (srs_ready, no files): "yes, proceed" triggers generation on both endpoints
+        for endpoint_kind in ('send', 'stream'):
+            sess = Session.objects.create(
+                user=self.user,
+                mode='mode1',
+                status='srs_ready',
+                summary_text='### Project Requirements Summary\nSimple Todo App',
+            )
+            Message.objects.create(session=sess, role='user', content='Build a todo app')
+            Message.objects.create(
+                session=sess,
+                role='assistant',
+                content='### Project Requirements Summary\nSimple Todo App\nReady to proceed?',
+            )
+
+            url = f'/api/chat/{sess.id}/{endpoint_kind}/'
+            resp = self.client.post(
+                url,
+                data=json.dumps({'message': 'yes, proceed', 'provider': 'mock'}),
+                content_type='application/json',
+                HTTP_X_RUN_SYNC='true',
+            )
+            self.assertEqual(resp.status_code, 200)
+            if endpoint_kind == 'stream':
+                _ = b"".join(resp.streaming_content)
+
+            self.assertEqual(
+                Job.objects.filter(session=sess).count(),
+                1,
+                f"Expected Job on {endpoint_kind} for 'yes, proceed' before generation",
+            )
+
+        # 2. On stream endpoint, a finished project with files must NOT start full generation from chat text alone
+        for finished_status in ('ready', 'needs_attention', 'completed'):
+            sess = Session.objects.create(
+                user=self.user,
+                mode='mode1',
+                status=finished_status,
+                summary_text='### Project Requirements Summary\nSimple Todo App',
+            )
+            Message.objects.create(session=sess, role='assistant', content='Ready to proceed?')
+            ProjectFile.objects.create(
+                session=sess,
+                path='app.py',
+                content='print("v1")\n',
+                status='verified',
+                current_version=1,
+            )
+
+            resp = self.client.post(
+                f'/api/chat/{sess.id}/stream/',
+                data=json.dumps({'message': 'yes, proceed', 'provider': 'mock'}),
+                content_type='application/json',
+                HTTP_X_RUN_SYNC='true',
+            )
+            self.assertEqual(resp.status_code, 200)
+            _ = b"".join(resp.streaming_content)
+            self.assertEqual(
+                Job.objects.filter(session=sess).count(),
+                0,
+                f"Finished session ({finished_status}) with files should not regenerate from chat text",
+            )
+
+        # 3. Explicit action='generate' on a finished project DOES start a job
+        sess_regen = Session.objects.create(
+            user=self.user,
+            mode='mode1',
+            status='ready',
+            summary_text='### Project Requirements Summary\nSimple Todo App',
+        )
+        ProjectFile.objects.create(
+            session=sess_regen,
+            path='app.py',
+            content='print("v1")\n',
+            status='verified',
+            current_version=1,
+        )
+        resp_regen = self.client.post(
+            f'/api/chat/{sess_regen.id}/stream/',
+            data=json.dumps({'message': 'Regenerate', 'action': 'generate', 'provider': 'mock'}),
+            content_type='application/json',
+            HTTP_X_RUN_SYNC='true',
+        )
+        self.assertEqual(resp_regen.status_code, 200)
+        _ = b"".join(resp_regen.streaming_content)
+        self.assertEqual(Job.objects.filter(session=sess_regen).count(), 1)
+
 
 class SelfHealingEngineTestCase(TestCase):
     """Unit and integration test suite for DevDialogue AI Autonomous Self-Healing Engine."""
