@@ -1974,6 +1974,7 @@
 
                         let totalSteps = 0;
                         let accumulatedText = '';
+                        let streamErrorMessage = '';
                         const reader = response.body.getReader();
                         const decoder = new TextDecoder();
                         let sseBuffer = '';
@@ -2113,20 +2114,55 @@
                                     textElem.textContent = accumulatedText;
                                     scrollToBottom();
 
+                                } else if (ev.type === 'error') {
+                                    streamErrorMessage = ev.message || 'An unexpected error occurred while generating the response.';
+                                    if (timeline) {
+                                        timeline.querySelectorAll('.activity-step.running').forEach((runningStep) => {
+                                            runningStep.className = 'activity-step failed';
+                                            const runningIcon = runningStep.querySelector('.step-icon');
+                                            if (runningIcon) {
+                                                runningIcon.className = 'step-icon failed';
+                                                runningIcon.textContent = '✗';
+                                            }
+                                        });
+                                    }
+                                    const errContentBox = document.getElementById(`content-${feedId}`);
+                                    if (errContentBox) {
+                                        const errHtml = `<div class="stream-error-message" role="alert">${escapeHtml(streamErrorMessage)}</div>`;
+                                        errContentBox.innerHTML = accumulatedText
+                                            ? renderMarkdownToHtml(accumulatedText) + errHtml
+                                            : errHtml;
+                                    }
+                                    scrollToBottom();
+
                                 } else if (ev.type === 'done') {
                                     clearInterval(timerInterval);
+                                    const isFailed = ev.status === 'failed' || Boolean(streamErrorMessage);
                                     if (feedBox) feedBox.classList.remove('is-running');
                                     if (statusIcon) {
-                                        statusIcon.className = 'activity-status-icon completed';
-                                        statusIcon.textContent = '✓';
+                                        if (isFailed) {
+                                            statusIcon.className = 'activity-status-icon failed';
+                                            statusIcon.textContent = '✗';
+                                        } else {
+                                            statusIcon.className = 'activity-status-icon completed';
+                                            statusIcon.textContent = '✓';
+                                        }
                                     }
                                     if (cursorElem) cursorElem.remove();
                                     
-                                    // Render complete markdown
+                                    // Render complete markdown or preserve error message
                                     const contentBox = document.getElementById(`content-${feedId}`);
                                     if (contentBox) {
-                                        contentBox.innerHTML = renderMarkdownToHtml(accumulatedText);
-                                        attachCodeCopyButtons(contentBox);
+                                        if (streamErrorMessage) {
+                                            const errHtml = `<div class="stream-error-message" role="alert">${escapeHtml(streamErrorMessage)}</div>`;
+                                            contentBox.innerHTML = accumulatedText
+                                                ? renderMarkdownToHtml(accumulatedText) + errHtml
+                                                : errHtml;
+                                            if (accumulatedText) attachCodeCopyButtons(contentBox);
+                                        } else {
+                                            contentBox.innerHTML = renderMarkdownToHtml(accumulatedText);
+                                            attachCodeCopyButtons(contentBox);
+                                        }
                                     }
 
                                     const finalSec = (ev.total_duration_ms ? (ev.total_duration_ms / 1000).toFixed(1) : ((Date.now() - streamStartTs) / 1000).toFixed(1)) + 's';
@@ -2157,7 +2193,7 @@
                                         openFileByPath(window._lastModifiedFilePath, true);
                                     }
 
-                                    if (ev.completeness_score !== undefined) {
+                                    if (!isFailed && ev.completeness_score !== undefined && ev.completeness_score !== null) {
                                         const scoreVal = document.getElementById('completeness-score-val');
                                         const barFill = document.getElementById('completeness-bar-fill');
                                         if (scoreVal) scoreVal.textContent = `${ev.completeness_score}%`;

@@ -1909,6 +1909,18 @@ class ChatTestCase(TestCase):
             if att.file:
                 att.file.delete(save=False)
 
+    def test_issue_21_chat_template_handles_stream_error_and_failed_done_events(self):
+        """Regression test (#21): chat.html handles ev.type === 'error', shows failed status icon, and preserves completeness score on failed done."""
+        sess = Session.objects.create(user=self.user, mode='mode1', status='active')
+        resp = self.client.get(reverse('chat', kwargs={'session_id': sess.uuid}))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+
+        self.assertIn("ev.type === 'error'", html)
+        self.assertIn('stream-error-message', html)
+        self.assertIn('activity-status-icon failed', html)
+        self.assertIn("ev.status === 'failed'", html)
+
 
 class SelfHealingEngineTestCase(TestCase):
     """Unit and integration test suite for DevDialogue AI Autonomous Self-Healing Engine."""
