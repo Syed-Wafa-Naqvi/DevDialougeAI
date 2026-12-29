@@ -1060,7 +1060,7 @@ class Fix36DjangoMigrationsReadmeAndUrlsTests(Fix33MultiPartAndStaticHtmlTests):
         cases = [
             (
                 "django",
-                {"manage.py": "import django\n", "items/models.py": "class A: pass\n"},
+                {"manage.py": "import django\n", "items/models.py": "from django.db import models\nclass Item(models.Model): pass\n"},
                 ["python3 -m venv venv", "source venv/bin/activate", "venv\\Scripts\\activate.bat", "pip install -r requirements.txt", "python manage.py makemigrations items", "python manage.py migrate"],
             ),
             (
@@ -1134,6 +1134,139 @@ class Fix36DjangoMigrationsReadmeAndUrlsTests(Fix33MultiPartAndStaticHtmlTests):
         self.assertTrue(any('missing_view' in m for m in bad_msgs))
         self.assertTrue(any('MissingClass' in m for m in bad_msgs))
         self.assertTrue(any('also_missing' in m for m in bad_msgs))
+
+
+class Fix37LastDjangoCasesTests(Fix33MultiPartAndStaticHtmlTests):
+    def test_1_full_job_django_with_non_django_ml_models_py_ignored(self):
+        files = {
+            "manage.py": "import django\n",
+            "requirements.txt": "django>=5.0\n",
+            "proj/__init__.py": "",
+            "proj/settings.py": "INSTALLED_APPS = ['django.contrib.auth', 'items']\n",
+            "items/__init__.py": "",
+            "items/models.py": "from django.db import models\nclass Item(models.Model):\n    name = models.CharField(max_length=50)\n",
+            "ml/__init__.py": "",
+            "ml/models.py": "def predict(x):\n    return x * 2\n\nclass LinearScorer:\n    def score(self, x):\n        return x\n",
+        }
+        job, session, zf = self._run_full_job_and_open_zip("DjangoWithML", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self._assert_valid_bash(zf["run.sh"], "django-ml")
+        self.assertIn("python manage.py makemigrations items", zf["run.sh"])
+        self.assertNotIn("makemigrations items ml", zf["run.sh"])
+        self.assertNotIn("makemigrations ml", zf["run.sh"])
+
+    def test_2_full_job_django_app_missing_from_installed_apps_reported_as_error(self):
+        from generator.verifier import StaticVerifier
+
+        files = {
+            "manage.py": "import django\n",
+            "requirements.txt": "django>=5.0\n",
+            "proj/__init__.py": "",
+            "proj/settings.py": "INSTALLED_APPS = ['django.contrib.auth', 'items']\n",
+            "items/__init__.py": "",
+            "items/models.py": "from django.db import models\nclass Item(models.Model):\n    name = models.CharField(max_length=50)\n",
+            "billing/__init__.py": "",
+            "billing/models.py": "from django.db import models\nclass Invoice(models.Model):\n    total = models.IntegerField()\n",
+        }
+        verif = StaticVerifier.verify_project(files)
+        missing_issues = [i for i in verif['issues'] if i['check'] == 'missing_installed_app']
+        self.assertEqual(len(missing_issues), 1)
+        self.assertEqual(missing_issues[0]['file'], 'proj/settings.py')
+        self.assertIn('billing', missing_issues[0]['message'])
+
+        # Full job detects the error and marks session needs_attention when repair mock cannot fix it
+        job, session, zf = self._run_full_job_and_open_zip("MissingAppDjango", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'needs_attention')
+        self.assertIn("billing", job.result_summary)
+        # billing is NOT in INSTALLED_APPS, so run.sh only migrates installed app 'items'
+        self.assertIn("python manage.py makemigrations items", zf["run.sh"])
+        self.assertNotIn("billing", zf["run.sh"])
+
+    def test_3_full_job_django_in_backend_replaces_ai_runner_without_makemigrations_and_formats_readme(self):
+        from unittest.mock import patch
+
+        files = {
+            "backend/manage.py": "import django\n",
+            "backend/requirements.txt": "django>=5.0\n",
+            "backend/proj/__init__.py": "",
+            "backend/proj/settings.py": "INSTALLED_APPS = ['django.contrib.auth', 'items.apps.ItemsConfig']\n",
+            "backend/items/__init__.py": "",
+            "backend/items/apps.py": "from django.apps import AppConfig\nclass ItemsConfig(AppConfig):\n    name = 'items'\n",
+            "backend/items/models.py": "from django.db import models\nclass Item(models.Model):\n    name = models.CharField(max_length=50)\n",
+            "frontend/package.json": json.dumps({"name": "web", "scripts": {"dev": "vite"}, "dependencies": {"react": "^18.0.0"}}),
+            "frontend/src/App.jsx": "export default function App() { return <div>Hi</div>; }\n",
+        }
+        ai_bad_multipart = json.dumps({
+            "detected_language": "python",
+            "files": [
+                {
+                    "path": "run.sh",
+                    "content": "#!/usr/bin/env bash\n(cd backend && python manage.py migrate && python manage.py runserver) &\n(cd frontend && npm install && npm run dev)\n",
+                },
+                {
+                    "path": "run.bat",
+                    "content": "@echo off\nstart cmd /k \"cd backend && python manage.py migrate && python manage.py runserver\"\ncd frontend && npm run dev\n",
+                },
+            ],
+        })
+
+        with patch('llm_engine.router.LLMRouter.generate', return_value=ai_bad_multipart):
+            job, session, zf = self._run_full_job_and_open_zip("BackendDjangoReact", files)
+
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self._assert_valid_bash(zf["run.sh"], "backend-django-replaced")
+        # Both run.sh and run.bat must have been replaced with our migration-complete versions
+        self.assertIn("python manage.py makemigrations items", zf["run.sh"])
+        self.assertIn("python manage.py makemigrations items", zf["run.bat"])
+
+        # README must show each part under its own heading, "Open a new terminal for each part", and Windows commands
+        readme = zf["README.md"]
+        self.assertIn("Open a new terminal for each part", readme)
+        self.assertIn("### backend (django)", readme)
+        self.assertIn("### frontend (node)", readme)
+        self.assertIn("**Windows**", readme)
+        self.assertIn("venv\\Scripts\\activate.bat", readme)
+        self.assertIn("python manage.py makemigrations items", readme)
+
+    def test_4_full_job_custom_user_abstract_user_and_indirect_model_inheritance(self):
+        files = {
+            "manage.py": "import django\n",
+            "requirements.txt": "django>=5.0\n",
+            "proj/__init__.py": "",
+            "proj/settings.py": "INSTALLED_APPS = ['django.contrib.auth', 'accounts', 'catalog']\n",
+            "accounts/__init__.py": "",
+            "accounts/models.py": (
+                "from django.contrib.auth.models import AbstractUser\n"
+                "from django.db import models\n"
+                "class CustomUser(AbstractUser):\n"
+                "    bio = models.TextField(blank=True)\n"
+            ),
+            "common/__init__.py": "",
+            "common/base.py": (
+                "from django.db import models\n"
+                "class TimeStampedModel(models.Model):\n"
+                "    created_at = models.DateTimeField(auto_now_add=True)\n"
+                "    class Meta:\n"
+                "        abstract = True\n"
+            ),
+            "catalog/__init__.py": "",
+            "catalog/models.py": (
+                "from common.base import TimeStampedModel\n"
+                "from django.db import models\n"
+                "class Product(TimeStampedModel):\n"
+                "    title = models.CharField(max_length=100)\n"
+            ),
+        }
+        job, session, zf = self._run_full_job_and_open_zip("CustomUserApp", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self._assert_valid_bash(zf["run.sh"], "custom-user-django")
+        self.assertIn("python manage.py makemigrations accounts catalog", zf["run.sh"])
+        self.assertIn("python manage.py makemigrations accounts catalog", zf["run.bat"])
+
 
 
 

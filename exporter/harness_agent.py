@@ -131,6 +131,15 @@ class AIHarnessPackager:
                 new_files.pop("run.sh", None)
                 new_files.pop("run.bat", None)
                 new_files.pop("README.md", None)
+            # Also validate Django migration commands for every Django part in AI-written scripts
+            for svc in subprojects:
+                if svc['stack'] == 'django':
+                    part_apps = cls._find_django_app_labels(svc['files'])
+                    if "run.sh" in new_files and not cls._django_script_has_valid_migrations(new_files["run.sh"], part_apps):
+                        new_files.pop("run.sh", None)
+                        new_files.pop("README.md", None)
+                    if "run.bat" in new_files and not cls._django_script_has_valid_migrations(new_files["run.bat"], part_apps):
+                        new_files.pop("run.bat", None)
         elif detected_stack == 'django':
             django_apps = cls._find_django_app_labels(existing_files)
             if "run.sh" in new_files and not cls._django_script_has_valid_migrations(new_files["run.sh"], django_apps):
@@ -703,30 +712,96 @@ class AIHarnessPackager:
 
         return parts
 
+    _DJANGO_MODEL_BASES = {
+        'Model', 'models.Model', 'AbstractUser', 'AbstractBaseUser', 'AbstractBaseSession',
+    }
+
     @classmethod
-    def _find_django_app_labels(cls, all_files: dict) -> list:
+    def _ast_base_name(cls, node) -> str:
+        import ast as _ast
+        if isinstance(node, _ast.Name):
+            return node.id
+        if isinstance(node, _ast.Attribute):
+            parent = cls._ast_base_name(node.value)
+            return f"{parent}.{node.attr}" if parent else node.attr
+        return ""
+
+    @classmethod
+    def _find_django_model_app_dirs(cls, all_files: dict) -> dict:
         """
-        Finds real Django apps that have models (a folder containing models.py or a models/
-        package). Excludes settings folders unless they also have models.
-        Uses AppConfig.label from apps.py if set, otherwise the last folder name
-        (e.g. apps/items -> items).
+        Finds every folder containing real Django model classes (inheriting from
+        models.Model directly, through another project class, or through a Django
+        model base such as AbstractUser / AbstractBaseUser).
+        Returns dict: {app_dir: {'label': str, 'dotted': str, 'config_class': str|None, 'model_file': str}}.
         """
-        app_dirs = set()
-        for path in (all_files or {}).keys():
+        import ast as _ast
+
+        # 1. Build project-wide class inheritance map across all .py files
+        class_bases = {}
+        ast_by_path = {}
+        for path, content in (all_files or {}).items():
+            if not path.endswith('.py') or not content:
+                continue
+            try:
+                tree = _ast.parse(content)
+            except SyntaxError:
+                continue
+            ast_by_path[path] = tree
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.ClassDef):
+                    bases = {cls._ast_base_name(b) for b in node.bases if cls._ast_base_name(b)}
+                    class_bases.setdefault(node.name, set()).update(bases)
+
+        def _is_django_model_base(base_name: str, visited=None) -> bool:
+            if not base_name:
+                return False
+            short = base_name.rsplit('.', 1)[-1]
+            if base_name in cls._DJANGO_MODEL_BASES or short in cls._DJANGO_MODEL_BASES:
+                return True
+            if visited is None:
+                visited = set()
+            if short in visited:
+                return False
+            visited.add(short)
+            for parent_base in class_bases.get(short, ()):
+                if _is_django_model_base(parent_base, visited):
+                    return True
+            return False
+
+        # 2. Group candidate model files by app directory
+        app_model_files = {}
+        for path in sorted((all_files or {}).keys()):
             norm = path.replace('\\', '/').lstrip('./')
             parts = norm.split('/')
             if len(parts) >= 2 and parts[-1] == 'models.py':
-                app_dirs.add('/'.join(parts[:-1]))
+                app_dir = '/'.join(parts[:-1])
+                app_model_files.setdefault(app_dir, []).append(path)
             elif len(parts) >= 3 and parts[-2] == 'models' and parts[-1].endswith('.py'):
-                app_dirs.add('/'.join(parts[:-2]))
+                app_dir = '/'.join(parts[:-2])
+                app_model_files.setdefault(app_dir, []).append(path)
 
-        labels = []
-        for app_dir in sorted(app_dirs):
+        result = {}
+        for app_dir, mfiles in sorted(app_model_files.items()):
+            has_real_model = False
+            for mf in mfiles:
+                tree = ast_by_path.get(mf)
+                if not tree:
+                    continue
+                for node in tree.body:
+                    if isinstance(node, _ast.ClassDef):
+                        if any(_is_django_model_base(cls._ast_base_name(b)) for b in node.bases):
+                            has_real_model = True
+                            break
+                if has_real_model:
+                    break
+            if not has_real_model:
+                continue
+
             label = None
+            config_class = None
             apps_py = all_files.get(f"{app_dir}/apps.py", '') or ''
             if apps_py:
                 try:
-                    import ast as _ast
                     tree = _ast.parse(apps_py)
                     for node in tree.body:
                         if isinstance(node, _ast.ClassDef):
@@ -736,6 +811,7 @@ class AIHarnessPackager:
                                 for b in node.bases
                             )
                             if is_app_cfg:
+                                config_class = node.name
                                 for stmt in node.body:
                                     if isinstance(stmt, _ast.Assign):
                                         for tgt in stmt.targets:
@@ -746,10 +822,95 @@ class AIHarnessPackager:
                     m = re.search(r'^\s*label\s*=\s*[\'"]([a-zA-Z0-9_]+)[\'"]', apps_py, re.MULTILINE)
                     if m:
                         label = m.group(1)
+
             if not label:
                 label = app_dir.rsplit('/', 1)[-1]
-            if label and label not in labels:
-                labels.append(label)
+            result[app_dir] = {
+                'label': label,
+                'dotted': app_dir.replace('/', '.'),
+                'config_class': config_class,
+                'model_file': mfiles[0],
+            }
+        return result
+
+    @classmethod
+    def _extract_installed_apps(cls, all_files: dict):
+        """
+        Extracts string entries from INSTALLED_APPS in settings.py (or settings/*.py).
+        Returns list[str] if INSTALLED_APPS was found and parsed, or None if not readable.
+        """
+        import ast as _ast
+
+        settings_paths = [
+            p for p in sorted((all_files or {}).keys())
+            if p.endswith('/settings.py') or p == 'settings.py' or ('/settings/' in p and p.endswith('.py'))
+        ]
+        if not settings_paths:
+            return None
+
+        found_any = False
+        entries = []
+
+        def _collect_strings(node):
+            if isinstance(node, (_ast.List, _ast.Tuple, _ast.Set)):
+                for elt in node.elts:
+                    if isinstance(elt, _ast.Constant) and isinstance(elt.value, str):
+                        entries.append(elt.value.strip())
+            elif isinstance(node, _ast.BinOp) and isinstance(node.op, _ast.Add):
+                _collect_strings(node.left)
+                _collect_strings(node.right)
+
+        for sp in settings_paths:
+            content = all_files.get(sp, '') or ''
+            try:
+                tree = _ast.parse(content)
+            except SyntaxError:
+                continue
+            for node in tree.body:
+                if isinstance(node, _ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, _ast.Name) and tgt.id == 'INSTALLED_APPS':
+                            found_any = True
+                            _collect_strings(node.value)
+                elif isinstance(node, _ast.AugAssign) and isinstance(node.target, _ast.Name) and node.target.id == 'INSTALLED_APPS':
+                    found_any = True
+                    _collect_strings(node.value)
+        return entries if found_any else None
+
+    @classmethod
+    def _is_app_in_installed_apps(cls, app_dir: str, label: str, config_class: str, installed_apps: list) -> bool:
+        dotted = app_dir.replace('/', '.')
+        last_name = app_dir.rsplit('/', 1)[-1]
+        candidates = {label, last_name, dotted}
+        if config_class:
+            candidates.add(f"{dotted}.apps.{config_class}")
+            candidates.add(f"{last_name}.apps.{config_class}")
+        for entry in installed_apps:
+            if entry in candidates:
+                return True
+            if entry.startswith(f"{dotted}.apps.") or entry.startswith(f"{last_name}.apps."):
+                return True
+        return False
+
+    @classmethod
+    def _find_django_app_labels(cls, all_files: dict) -> list:
+        """
+        Finds real Django apps that define Django models (inheriting from models.Model,
+        AbstractUser, etc.) AND appear in INSTALLED_APPS (when INSTALLED_APPS is readable).
+        Uses AppConfig.label if set, otherwise the last folder name (e.g. apps/items -> items).
+        """
+        model_apps = cls._find_django_model_app_dirs(all_files)
+        if not model_apps:
+            return []
+
+        installed_apps = cls._extract_installed_apps(all_files)
+        labels = []
+        for app_dir, info in model_apps.items():
+            if installed_apps is not None:
+                if not cls._is_app_in_installed_apps(app_dir, info['label'], info['config_class'], installed_apps):
+                    continue
+            if info['label'] not in labels:
+                labels.append(info['label'])
         return sorted(labels)
 
     @classmethod
@@ -1866,6 +2027,58 @@ class AIHarnessPackager:
         )
 
     @classmethod
+    def _build_multipart_manual_section(cls, all_files: dict) -> str:
+        subprojects = cls._detect_subprojects(all_files)
+        if not subprojects:
+            return "## Option 2: Manual Terminal Run\n\n```bash\n./run.sh\n```"
+
+        lines = [
+            "## Option 2: Manual Terminal Run",
+            "",
+            "Open a new terminal for each part:",
+        ]
+        for svc in subprojects:
+            sdir = svc['dir']
+            stack = svc['stack']
+            pfiles = svc['files']
+            port = svc.get('port')
+            title = "Root" if sdir == '.' else sdir
+            lines.append("")
+            lines.append(f"### {title} ({stack}) — {svc['address']}")
+            lines.append("")
+
+            cd_unix = "" if sdir == '.' else f"cd {sdir}\n"
+            cd_win = "" if sdir == '.' else f"cd {sdir}\n"
+
+            if stack in ('django', 'python'):
+                p_num = port or 8000
+                if stack == 'django':
+                    app_labels = cls._find_django_app_labels(pfiles)
+                    mm_line = f"python manage.py makemigrations {' '.join(app_labels)}\n" if app_labels else ""
+                    tail = f"{mm_line}python manage.py migrate\npython manage.py runserver 127.0.0.1:{p_num}"
+                else:
+                    tail = cls._find_python_entry(pfiles, port=p_num)[0]
+                unix_cmds = f"{cd_unix}python3 -m venv venv\nsource venv/bin/activate\npip install -r requirements.txt\n{tail}"
+                win_cmds = f"{cd_win}python -m venv venv\nvenv\\Scripts\\activate.bat\npip install -r requirements.txt\n{tail}"
+            else:
+                manual_cmd = svc.get('manual') or cls._build_manual_command(pfiles, stack, port=port)
+                unix_cmds = manual_cmd if sdir == '.' else f"cd {sdir} && {manual_cmd}"
+                win_cmds = manual_cmd if sdir == '.' else f"cd {sdir} && {manual_cmd}"
+
+            lines.append("- **macOS / Linux**:")
+            lines.append("  ```bash")
+            for ln in unix_cmds.splitlines():
+                lines.append(f"  {ln}")
+            lines.append("  ```")
+            lines.append("- **Windows**:")
+            lines.append("  ```cmd")
+            for ln in win_cmds.splitlines():
+                lines.append(f"  {ln}")
+            lines.append("  ```")
+
+        return "\n".join(lines)
+
+    @classmethod
     def _build_turnkey_readme(cls, display_title: str, all_files: dict, stack: str = 'unknown', verification_summary: str = None, has_errors: bool = False, **kwargs) -> str:
         files_list = "\n".join([f"- `{p}`" for p in sorted(all_files.keys()) if p != "README.md"])
         verif_section = cls._build_verification_section(all_files, verification_summary=verification_summary)
@@ -1904,7 +2117,9 @@ class AIHarnessPackager:
             )
 
         label = stack_labels[stack]
-        if stack in ('django', 'python'):
+        if stack == 'subprojects':
+            manual_section = cls._build_multipart_manual_section(all_files)
+        elif stack in ('django', 'python'):
             manual_section = cls._build_python_manual_section(all_files, stack)
         else:
             manual_cmd = cls._build_manual_command(all_files, stack)

@@ -412,6 +412,46 @@ class StaticVerifier:
                     if view_arg is not None:
                         _check_view_expr(view_arg)
 
+        # Check that every folder with real Django models is registered in INSTALLED_APPS
+        from exporter.harness_agent import AIHarnessPackager
+        django_roots = set()
+        for p in files.keys():
+            if p == 'manage.py':
+                django_roots.add('')
+            elif p.endswith('/manage.py'):
+                django_roots.add(p[:-len('manage.py')])
+        if not django_roots and any(p.endswith('/settings.py') or p == 'settings.py' for p in files.keys()):
+            django_roots.add('')
+
+        for prefix in sorted(django_roots):
+            if prefix:
+                slice_files = {p[len(prefix):]: c for p, c in files.items() if p.startswith(prefix)}
+            else:
+                slice_files = files
+            installed_apps = AIHarnessPackager._extract_installed_apps(slice_files)
+            if installed_apps is None:
+                continue
+            settings_rel = next(
+                (p for p in sorted(slice_files.keys()) if p.endswith('/settings.py') or p == 'settings.py'),
+                'settings.py',
+            )
+            settings_full = f"{prefix}{settings_rel}"
+            model_apps = AIHarnessPackager._find_django_model_app_dirs(slice_files)
+            for app_dir, info in model_apps.items():
+                if not AIHarnessPackager._is_app_in_installed_apps(
+                    app_dir, info['label'], info['config_class'], installed_apps
+                ):
+                    issues.append(cls._create_issue(
+                        file_path=settings_full,
+                        line=1,
+                        severity='error',
+                        check='missing_installed_app',
+                        message=(
+                            f"Django app '{info['dotted']}' defines Django models in '{prefix}{info['model_file']}' "
+                            "but is missing from INSTALLED_APPS."
+                        ),
+                    ))
+
         return issues
 
     @classmethod
