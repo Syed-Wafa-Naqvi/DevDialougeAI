@@ -587,13 +587,16 @@ def _stream_agent_response_inner(
             ))
 
             file_list_str = "\n".join([f"- **`{p}`**" for p in modified_paths]) if modified_paths else "All files inspected and harmonized."
-            status_summary = "**All compiler and static checks passed with 0 errors.**" if rem_errors == 0 else f"**{rem_errors} error(s) remaining.**"
+            honest_summary = repair_res.get('honest_message') or (
+                f"**{rem_errors} error(s) remaining.**" if rem_errors else "Project files inspected."
+            )
+            heading = "### Codebase Repair Completed" if rem_errors == 0 else "### Codebase Repair Needs Attention"
 
             response_text = (
-                f"### Codebase Repaired and Verified\n\n"
+                f"{heading}\n\n"
                 f"I have inspected the project and applied repairs across the following files:\n\n"
                 f"{file_list_str}\n\n"
-                f"**Verification Status**: {status_summary}\n\n"
+                f"{honest_summary}\n\n"
                 f"You can review the updated code in the editor or download the updated project ZIP package."
             )
 

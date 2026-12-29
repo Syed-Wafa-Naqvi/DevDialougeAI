@@ -63,7 +63,8 @@ class CodeRepairEngine:
         UniversalProjectHarmonizer.harmonize(current_files)
 
         # Initial Verification Run
-        initial_verif = StaticVerifier.verify_project(current_files, plan_data=plan_data)
+        static_verif = StaticVerifier.verify_project(current_files, plan_data=plan_data)
+        initial_verif = static_verif
         cls._record_verification_run(session, initial_verif, level='static')
 
         runtime_res = None
@@ -76,7 +77,10 @@ class CodeRepairEngine:
 
         if initial_verif['error_count'] == 0:
             status = 'verified' if initial_verif['warning_count'] == 0 else 'verified_with_warnings'
-            msg = cls._format_honest_message(len(current_files), attempts, initial_verif, status, runtime_res=runtime_res)
+            msg = cls._format_honest_message(
+                len(current_files), attempts, initial_verif, status,
+                runtime_res=runtime_res, files=current_files, static_verif=static_verif,
+            )
             return {
                 'status': status,
                 'files': current_files,
@@ -131,7 +135,8 @@ class CodeRepairEngine:
                 continue
 
             # Re-verify candidate files
-            candidate_verif = StaticVerifier.verify_project(candidate_files, plan_data=plan_data)
+            candidate_static = StaticVerifier.verify_project(candidate_files, plan_data=plan_data)
+            candidate_verif = candidate_static
             if candidate_verif['error_count'] == 0:
                 runtime_cand = RuntimeVerifier.run_verification(candidate_files, user=user, plan_data=plan_data)
                 if runtime_cand.get('executed') and not runtime_cand['passed']:
@@ -143,6 +148,7 @@ class CodeRepairEngine:
             if candidate_errors < initial_verif['error_count'] or candidate_errors == 0:
                 logger.info("[REPAIR PROGRESS] Errors reduced: %d -> %d", initial_verif['error_count'], candidate_errors)
                 current_files = candidate_files
+                static_verif = candidate_static
                 initial_verif = candidate_verif
                 prev_fingerprints = {i['fingerprint'] for i in candidate_verif['issues'] if i['severity'] == 'error'}
                 cls._persist_repaired_files(session, current_files, validated_ops)
@@ -163,7 +169,10 @@ class CodeRepairEngine:
 
             if initial_verif['error_count'] == 0:
                 status = 'verified' if initial_verif['warning_count'] == 0 else 'verified_with_warnings'
-                msg = cls._format_honest_message(len(current_files), attempts, initial_verif, status, runtime_res=runtime_res)
+                msg = cls._format_honest_message(
+                    len(current_files), attempts, initial_verif, status,
+                    runtime_res=runtime_res, files=current_files, static_verif=static_verif,
+                )
                 return {
                     'status': status,
                     'files': current_files,
@@ -174,7 +183,10 @@ class CodeRepairEngine:
 
         # If loop finishes with remaining errors
         status = 'needs_attention'
-        msg = cls._format_honest_message(len(current_files), attempts, initial_verif, status, runtime_res=runtime_res)
+        msg = cls._format_honest_message(
+            len(current_files), attempts, initial_verif, status,
+            runtime_res=runtime_res, files=current_files, static_verif=static_verif,
+        )
         return {
             'status': status,
             'files': current_files,
@@ -264,21 +276,176 @@ class CodeRepairEngine:
                     pf.create_new_version(current_files[path], source='repair')
 
 
+    _EXT_TO_LANGUAGE = {
+        '.py': 'Python',
+        '.pyi': 'Python',
+        '.dart': 'Dart/Flutter',
+        '.js': 'JavaScript',
+        '.jsx': 'JavaScript',
+        '.mjs': 'JavaScript',
+        '.cjs': 'JavaScript',
+        '.ts': 'TypeScript',
+        '.tsx': 'TypeScript',
+        '.java': 'Java',
+        '.kt': 'Kotlin',
+        '.kts': 'Kotlin',
+        '.swift': 'Swift',
+        '.cs': 'C#',
+        '.php': 'PHP',
+        '.rb': 'Ruby',
+        '.go': 'Go',
+        '.rs': 'Rust',
+        '.c': 'C',
+        '.cpp': 'C++',
+        '.cc': 'C++',
+        '.cxx': 'C++',
+        '.vue': 'Vue',
+        '.svelte': 'Svelte',
+        '.sh': 'Shell',
+        '.css': 'CSS',
+        '.scss': 'SCSS',
+        '.html': 'HTML',
+        '.htm': 'HTML',
+        '.erb': 'ERB',
+        '.cshtml': 'Razor',
+        '.razor': 'Razor',
+        '.scala': 'Scala',
+    }
+
+    _NON_CODE_EXTENSIONS = {
+        '.md', '.txt', '.json', '.jsonc', '.yaml', '.yml', '.toml', '.ini', '.cfg',
+        '.xml', '.properties', '.gradle', '.csproj', '.sln', '.props', '.resx',
+        '.plist', '.storyboard', '.xib', '.pbxproj', '.entitlements', '.xcconfig',
+        '.pro', '.lock', '.bat', '.cmd', '.ps1', '.gitignore', '.gitkeep',
+        '.env.example', '.sql', '.csv', '.svg', '.prisma', '.graphql', '.proto',
+    }
+
     @classmethod
-    def _format_honest_message(cls, file_count: int, attempts: int, verif_result: dict, status: str, runtime_res: dict = None) -> str:
+    def _language_for_path(cls, path: str) -> str:
+        lower = (path or '').lower()
+        basename = lower.rsplit('/', 1)[-1]
+        if lower.endswith('.blade.php'):
+            return 'Blade'
+        if basename in ('dockerfile', 'makefile', 'procfile', 'gemfile', 'license', 'cname', 'artisan', 'gradlew', 'mvnw', 'rakefile', 'podfile') or basename.startswith('.'):
+            return None
+        for ext, lang in cls._EXT_TO_LANGUAGE.items():
+            if lower.endswith(ext):
+                return lang
+        if '.' in basename:
+            ext = '.' + basename.rsplit('.', 1)[-1]
+            if ext in cls._NON_CODE_EXTENSIONS:
+                return None
+            return ext.lstrip('.').upper()
+        return None
+
+    @classmethod
+    def build_verification_breakdown(cls, files: dict = None, static_verif: dict = None, runtime_res: dict = None) -> dict:
+        """
+        Categorizes every code language in `files` into three honest buckets:
+        - compiler_checked: list of strings like 'Java (javac -proc:none)'
+        - syntax_only: list of language names checked by parser/AST only
+        - not_checked: list of language names not checked by any tool
+        - has_swift: bool (triggers the Mac build note)
+        """
+        files = files or {}
+        static_verif = static_verif or {}
+        runtime_res = runtime_res or {}
+
+        compiler_map = dict(runtime_res.get('compiler_checked_languages') or {})
+        checked_files = set(static_verif.get('checked_files') or [])
+        unchecked_files = set(static_verif.get('unchecked_files') or [])
+        unchecked_langs = set(static_verif.get('unchecked_languages') or [])
+
+        # Group project code files by language
+        lang_to_files = {}
+        for path in sorted(files.keys()):
+            lang = cls._language_for_path(path)
+            if lang:
+                lang_to_files.setdefault(lang, []).append(path)
+
+        compiler_checked = []
+        syntax_only = []
+        not_checked = []
+        has_swift = 'Swift' in lang_to_files
+
+        for lang, lang_files in lang_to_files.items():
+            if lang in compiler_map:
+                tool = compiler_map[lang]
+                compiler_checked.append(f"{lang} ({tool})" if tool else lang)
+            elif any(f in checked_files for f in lang_files) and lang.lower() not in {u.lower() for u in unchecked_langs}:
+                syntax_only.append(lang)
+            else:
+                not_checked.append(lang)
+
+        # Also surface any unchecked languages explicitly reported by StaticVerifier
+        for u_lang in sorted(unchecked_langs):
+            if not any(u_lang.lower() in x.lower() for x in compiler_checked + syntax_only + not_checked):
+                not_checked.append(u_lang)
+
+        return {
+            'compiler_checked': compiler_checked,
+            'syntax_only': syntax_only,
+            'not_checked': not_checked,
+            'has_swift': has_swift,
+        }
+
+    @classmethod
+    def format_verification_breakdown(cls, breakdown: dict) -> str:
+        compiler_str = ", ".join(breakdown.get('compiler_checked') or []) or "None"
+        syntax_str = ", ".join(breakdown.get('syntax_only') or []) or "None"
+        not_checked_str = ", ".join(breakdown.get('not_checked') or []) or "None"
+
+        lines = [
+            f"- **Checked with a compiler/analyzer**: {compiler_str}",
+            f"- **Syntax checked only**: {syntax_str}",
+            f"- **Not checked**: {not_checked_str}",
+        ]
+        if breakdown.get('has_swift'):
+            lines.append("- **Note**: Swift requires a Mac with Xcode to build.")
+        return "\n".join(lines)
+
+    @classmethod
+    def _format_honest_message(
+        cls,
+        file_count: int,
+        attempts: int,
+        verif_result: dict,
+        status: str,
+        runtime_res: dict = None,
+        files: dict = None,
+        static_verif: dict = None,
+    ) -> str:
+        breakdown = cls.build_verification_breakdown(
+            files=files,
+            static_verif=static_verif if static_verif is not None else verif_result,
+            runtime_res=runtime_res,
+        )
+        breakdown_text = cls.format_verification_breakdown(breakdown)
+        any_checked = bool(breakdown['compiler_checked'] or breakdown['syntax_only']) or files is None
+
         if status in ('verified', 'verified_with_warnings'):
             repair_str = f" after {attempts} repair loop{'s' if attempts > 1 else ''}" if attempts > 0 else ""
             warn_str = f" ({verif_result['warning_count']} warnings)" if verif_result['warning_count'] > 0 else ""
+
+            if not any_checked:
+                header = f"{file_count} project files generated. No automated checks ran for these file types."
+                return f"{header}\n\n{breakdown_text}"
+
             if runtime_res and runtime_res.get('executed'):
-                runtime_str = " Runtime checks passed."
+                runtime_str = " Compiler/runtime checks passed."
             elif runtime_res and runtime_res.get('reason') and 'skipped: requires' in runtime_res['reason']:
                 runtime_str = f" ({runtime_res['reason']})."
             else:
                 runtime_str = " Runtime checks were not run."
-            return f"{file_count} project files generated. Static verification passed{repair_str}{warn_str}.{runtime_str}"
+
+            header = f"{file_count} project files generated. Static verification passed{repair_str}{warn_str}.{runtime_str}"
+            return f"{header}\n\n{breakdown_text}"
 
         # status == 'needs_attention'
-        error_lines = [f"• {i['file']}: {i['message']}" for i in verif_result['issues'] if i['severity'] == 'error']
+        error_lines = [f"- {i['file']}: {i['message']}" for i in verif_result['issues'] if i['severity'] == 'error']
         err_list = "\n".join(error_lines[:5])
-        return f"{file_count} files generated. {verif_result['error_count']} verification issue(s) remain that could not be auto-fixed:\n{err_list}"
+        return (
+            f"{file_count} files generated. {verif_result['error_count']} verification issue(s) remain that could not be auto-fixed:\n"
+            f"{err_list}\n\n{breakdown_text}"
+        )
 

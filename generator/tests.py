@@ -1934,6 +1934,300 @@ class Fix29MultiStackPlanningAndCodegenTests(TestCase):
         self.assertNotIn("secret_helper", sigs["order_service.rb"])
 
 
+class Fix30CompilersAndHonestReportingTests(TestCase):
+    def test_php_verification_valid_broken_and_skips_blade(self):
+        import shutil
+        # *.blade.php must never be passed to php -l
+        blade_only = {"resources/views/home.blade.php": "<div>{{ $title }}</div>"}
+        res_blade = RuntimeVerifier.run_php_verification(blade_only)
+        self.assertFalse(res_blade['executed'])
+
+        if not shutil.which('php'):
+            self.skipTest("php binary not installed")
+
+        valid_php = {"index.php": "<?php\nfunction greet(string $name): string { return 'Hi ' . $name; }\n"}
+        res_ok = RuntimeVerifier.run_php_verification(valid_php)
+        self.assertTrue(res_ok['executed'])
+        self.assertTrue(res_ok['passed'], res_ok.get('issues'))
+
+        broken_php = {"index.php": "<?php\nfunction greet($name { return $name; }\n"}
+        res_bad = RuntimeVerifier.run_php_verification(broken_php)
+        self.assertTrue(res_bad['executed'])
+        self.assertFalse(res_bad['passed'])
+        self.assertGreater(res_bad['error_count'], 0)
+
+    def test_ruby_verification_valid_and_broken(self):
+        import shutil
+        if not shutil.which('ruby'):
+            self.skipTest("ruby binary not installed")
+
+        valid_rb = {"app.rb": "class Greeter\n  def hi(name)\n    puts name\n  end\nend\n"}
+        res_ok = RuntimeVerifier.run_ruby_verification(valid_rb)
+        self.assertTrue(res_ok['executed'])
+        self.assertTrue(res_ok['passed'], res_ok.get('issues'))
+
+        broken_rb = {"app.rb": "def greet(name\n  puts name\nend\n"}
+        res_bad = RuntimeVerifier.run_ruby_verification(broken_rb)
+        self.assertTrue(res_bad['executed'])
+        self.assertFalse(res_bad['passed'])
+        self.assertGreater(res_bad['error_count'], 0)
+
+    def test_go_verification_valid_and_broken(self):
+        import shutil
+        if not shutil.which('gofmt'):
+            self.skipTest("gofmt binary not installed")
+
+        valid_go = {"main.go": 'package main\nimport "fmt"\nfunc main() { fmt.Println("hi") }\n'}
+        res_ok = RuntimeVerifier.run_go_verification(valid_go)
+        self.assertTrue(res_ok['executed'])
+        self.assertTrue(res_ok['passed'], res_ok.get('issues'))
+
+        broken_go = {"main.go": 'package main\nfunc main( { }\n'}
+        res_bad = RuntimeVerifier.run_go_verification(broken_go)
+        self.assertTrue(res_bad['executed'])
+        self.assertFalse(res_bad['passed'])
+        self.assertGreater(res_bad['error_count'], 0)
+
+    def test_java_verification_plain_and_spring_imports(self):
+        import shutil
+        if not shutil.which('javac'):
+            self.skipTest("javac binary not installed")
+
+        # 1. Valid plain Java
+        valid_java = {
+            "Main.java": "public class Main {\n    public static void main(String[] args) {\n        System.out.println(\"hi\");\n    }\n}\n"
+        }
+        res_ok = RuntimeVerifier.run_java_verification(valid_java)
+        self.assertTrue(res_ok['executed'])
+        self.assertTrue(res_ok['passed'], res_ok.get('issues'))
+
+        # 2. Broken plain Java
+        broken_java = {
+            "Main.java": "public class Main {\n    public static void main(String[] args) {\n        int x = ;\n    }\n}\n"
+        }
+        res_bad = RuntimeVerifier.run_java_verification(broken_java)
+        self.assertTrue(res_bad['executed'])
+        self.assertFalse(res_bad['passed'])
+        self.assertGreater(res_bad['error_count'], 0)
+
+        # 3. Valid Java with Spring Boot external imports -> passes (missing external symbols ignored)
+        spring_valid = {
+            "pom.xml": "<project></project>",
+            "src/main/java/com/demo/HelloController.java": (
+                "package com.demo;\n"
+                "import org.springframework.web.bind.annotation.GetMapping;\n"
+                "import org.springframework.web.bind.annotation.RestController;\n"
+                "@RestController\n"
+                "public class HelloController {\n"
+                "    @GetMapping(\"/hello\")\n"
+                "    public String hello() {\n"
+                "        return \"hello\";\n"
+                "    }\n"
+                "}\n"
+            ),
+        }
+        res_spring_ok = RuntimeVerifier.run_java_verification(spring_valid)
+        self.assertTrue(res_spring_ok['executed'])
+        self.assertTrue(res_spring_ok['passed'], res_spring_ok.get('issues'))
+
+        # 4. Spring Boot controller WITH a syntax error -> still fails!
+        spring_broken = {
+            "pom.xml": "<project></project>",
+            "src/main/java/com/demo/HelloController.java": (
+                "package com.demo;\n"
+                "import org.springframework.web.bind.annotation.GetMapping;\n"
+                "import org.springframework.web.bind.annotation.RestController;\n"
+                "@RestController\n"
+                "public class HelloController {\n"
+                "    @GetMapping(\"/hello\")\n"
+                "    public String hello() {\n"
+                "        return \"hello\"\n"
+                "    }\n"
+                "}\n"
+            ),
+        }
+        res_spring_bad = RuntimeVerifier.run_java_verification(spring_broken)
+        self.assertTrue(res_spring_bad['executed'])
+        self.assertFalse(res_spring_bad['passed'])
+        self.assertGreater(res_spring_bad['error_count'], 0)
+
+    def test_missing_tools_return_executed_false_with_reason(self):
+        from unittest.mock import patch
+
+        with patch('shutil.which', return_value=None):
+            for fn, files in [
+                (RuntimeVerifier.run_php_verification, {"index.php": "<?php echo 1; ?>"}),
+                (RuntimeVerifier.run_ruby_verification, {"app.rb": "puts 1"}),
+                (RuntimeVerifier.run_go_verification, {"main.go": "package main\nfunc main() {}"}),
+                (RuntimeVerifier.run_java_verification, {"Main.java": "public class Main {}"}),
+                (RuntimeVerifier.run_node_verification, {"app.js": "const x = 1;"}),
+                (RuntimeVerifier.run_shell_verification, {"run.sh": "#!/usr/bin/env bash\necho ok\n"}),
+                (RuntimeVerifier.run_c_cpp_verification, {"main.c": "int main() { return 0; }"}),
+            ]:
+                res = fn(files)
+                self.assertFalse(res['executed'], f"{fn.__name__} should return executed=False when tool missing")
+                self.assertTrue(res.get('reason'), f"{fn.__name__} should include a reason")
+
+    def test_timeout_and_crash_return_executed_false_with_reason(self):
+        import subprocess
+        from unittest.mock import patch, MagicMock
+
+        # Dart/Flutter analyze timeout MUST NOT return executed=True, passed=True
+        with patch.object(RuntimeVerifier, '_find_flutter_binary', return_value='/fake/flutter'), \
+             patch('subprocess.run', side_effect=[MagicMock(returncode=0), subprocess.TimeoutExpired(cmd='flutter', timeout=30)]):
+            res_dart = RuntimeVerifier.run_dart_verification({"lib/main.dart": "void main() {}"})
+        self.assertFalse(res_dart['executed'])
+        self.assertIn('timed out', res_dart.get('reason', ''))
+
+        # Other compiler checks on timeout
+        for fn, files in [
+            (RuntimeVerifier.run_php_verification, {"index.php": "<?php echo 1; ?>"}),
+            (RuntimeVerifier.run_ruby_verification, {"app.rb": "puts 1"}),
+            (RuntimeVerifier.run_go_verification, {"main.go": "package main\nfunc main() {}"}),
+            (RuntimeVerifier.run_java_verification, {"Main.java": "public class Main {}"}),
+            (RuntimeVerifier.run_node_verification, {"app.js": "const x = 1;"}),
+            (RuntimeVerifier.run_shell_verification, {"run.sh": "#!/usr/bin/env bash\necho ok\n"}),
+        ]:
+            with patch('shutil.which', return_value='/fake/tool'), \
+                 patch('subprocess.run', side_effect=subprocess.TimeoutExpired(cmd='tool', timeout=10)):
+                res = fn(files)
+            self.assertFalse(res['executed'], f"{fn.__name__} must return executed=False on timeout")
+            self.assertIn('timed out', res.get('reason', ''))
+
+        # Crash (negative returncode)
+        with patch('shutil.which', return_value='/fake/javac'), \
+             patch('subprocess.run', return_value=MagicMock(returncode=-11, stdout='', stderr='')):
+            res_crash = RuntimeVerifier.run_java_verification({"Main.java": "public class Main {}"})
+        self.assertFalse(res_crash['executed'])
+        self.assertIn('crashed', res_crash.get('reason', ''))
+
+    def test_php_ruby_go_output_parsing_mocked(self):
+        from unittest.mock import patch, MagicMock
+
+        # PHP parse error
+        with patch('shutil.which', return_value='/fake/php'), \
+             patch('subprocess.run', return_value=MagicMock(
+                 returncode=255,
+                 stdout="PHP Parse error: syntax error, unexpected '{' in /tmp/index.php on line 2\n",
+                 stderr=""
+             )):
+            res_php = RuntimeVerifier.run_php_verification({"index.php": "<?php\nfunction f($a {\n"})
+        self.assertTrue(res_php['executed'])
+        self.assertFalse(res_php['passed'])
+        self.assertEqual(res_php['issues'][0]['line'], 2)
+
+        # Ruby syntax error
+        with patch('shutil.which', return_value='/fake/ruby'), \
+             patch('subprocess.run', return_value=MagicMock(
+                 returncode=1,
+                 stdout="",
+                 stderr="/tmp/app.rb:3: syntax error, unexpected end-of-input\n"
+             )):
+            res_rb = RuntimeVerifier.run_ruby_verification({"app.rb": "def a\n"})
+        self.assertTrue(res_rb['executed'])
+        self.assertFalse(res_rb['passed'])
+        self.assertEqual(res_rb['issues'][0]['line'], 3)
+
+        # Go gofmt -e syntax error
+        with patch('shutil.which', return_value='/fake/gofmt'), \
+             patch('subprocess.run', return_value=MagicMock(
+                 returncode=2,
+                 stdout="",
+                 stderr="/tmp/main.go:4:12: expected ')', found '{'\n"
+             )):
+            res_go = RuntimeVerifier.run_go_verification({"main.go": "package main\nfunc main( {\n"})
+        self.assertTrue(res_go['executed'])
+        self.assertFalse(res_go['passed'])
+        self.assertEqual(res_go['issues'][0]['line'], 4)
+
+    def test_honest_messages_and_readme_verification_summary(self):
+        from generator.repair import CodeRepairEngine
+        from exporter.harness_agent import AIHarnessPackager
+
+        # 1. Mixed project: Java compiler-checked, Kotlin syntax-only, Blade not checked
+        mixed_files = {
+            "Main.java": "public class Main {}",
+            "App.kt": "fun main() {}",
+            "views/home.blade.php": "<h1>Hi</h1>",
+        }
+        static_res = {
+            'passed': True,
+            'error_count': 0,
+            'warning_count': 0,
+            'issues': [],
+            'checked_files': ['Main.java', 'App.kt'],
+            'unchecked_files': ['views/home.blade.php'],
+            'unchecked_languages': [],
+        }
+        runtime_res = {
+            'executed': True,
+            'passed': True,
+            'error_count': 0,
+            'warning_count': 0,
+            'issues': [],
+            'compiler_checked_languages': {'Java': 'javac -proc:none'},
+        }
+        msg = CodeRepairEngine._format_honest_message(
+            len(mixed_files), 0, static_res, 'verified',
+            runtime_res=runtime_res, files=mixed_files, static_verif=static_res,
+        )
+        self.assertIn("Checked with a compiler/analyzer**: Java (javac -proc:none)", msg)
+        self.assertIn("Syntax checked only**: Kotlin", msg)
+        self.assertIn("Not checked**: Blade", msg)
+
+        # 2. Unchecked-only project: must NEVER say "verified" or "Static verification passed"
+        unchecked_files = {"notes.xyz": "opaque data"}
+        static_unchecked = {
+            'passed': True, 'error_count': 0, 'warning_count': 0, 'issues': [],
+            'checked_files': [], 'unchecked_files': ['notes.xyz'], 'unchecked_languages': [],
+        }
+        msg_unchecked = CodeRepairEngine._format_honest_message(
+            1, 0, static_unchecked, 'verified',
+            runtime_res={'executed': False, 'passed': True}, files=unchecked_files, static_verif=static_unchecked,
+        )
+        self.assertNotIn("verified", msg_unchecked.lower())
+        self.assertNotIn("Static verification passed", msg_unchecked)
+        self.assertIn("Not checked**: XYZ", msg_unchecked)
+
+        # 3. Swift project: must state it needs a Mac to build (in message AND README)
+        swift_files = {"Sources/App.swift": "import SwiftUI\nstruct AppView: View { var body: some View { Text(\"Hi\") } }\n"}
+        static_swift = {
+            'passed': True, 'error_count': 0, 'warning_count': 0, 'issues': [],
+            'checked_files': ['Sources/App.swift'], 'unchecked_files': [], 'unchecked_languages': [],
+        }
+        msg_swift = CodeRepairEngine._format_honest_message(
+            1, 0, static_swift, 'verified',
+            runtime_res={'executed': False, 'passed': True}, files=swift_files, static_verif=static_swift,
+        )
+        self.assertIn("Mac", msg_swift)
+        self.assertIn("Syntax checked only**: Swift", msg_swift)
+
+        readme_swift = AIHarnessPackager._build_turnkey_readme("SwiftDemo", swift_files, stack="ios_swift")
+        self.assertIn("## Verification Summary", readme_swift)
+        self.assertIn("Checked with a compiler/analyzer", readme_swift)
+        self.assertIn("Syntax checked only", readme_swift)
+        self.assertIn("Not checked", readme_swift)
+        self.assertIn("Mac", readme_swift)
+
+        # 4. needs_attention message includes error list and breakdown
+        err_verif = {
+            'passed': False,
+            'error_count': 1,
+            'warning_count': 0,
+            'issues': [{'file': 'Main.java', 'line': 3, 'severity': 'error', 'check': 'javac', 'message': "';' expected"}],
+            'checked_files': ['Main.java'],
+            'unchecked_files': [],
+            'unchecked_languages': [],
+        }
+        msg_err = CodeRepairEngine._format_honest_message(
+            1, 2, err_verif, 'needs_attention',
+            runtime_res=runtime_res, files={"Main.java": "class Main {}"}, static_verif=err_verif,
+        )
+        self.assertIn("1 verification issue(s) remain", msg_err)
+        self.assertIn("Checked with a compiler/analyzer", msg_err)
+
+
+
 
 
 

@@ -181,43 +181,49 @@ class RuntimeVerifier:
                         timeout=30,
                         preexec_fn=cls._get_preexec_fn()
                     )
-                    stdout = res.stdout or ''
-                    # Pattern 1: Flutter analyze standard output
-                    p1 = re.compile(r'^\s*(error|warning|info)\s+[•-]\s+(.+?)\s+[•-]\s+([^:]+):(\d+):(\d+)(?:\s+[•-]\s+([a-zA-Z0-9_]+))?', re.MULTILINE)
-                    for m in p1.finditer(stdout):
-                        sev = m.group(1).lower()
-                        if sev == 'info':
-                            continue
-                        msg = m.group(2).strip()
-                        raw_file = m.group(3).strip()
-                        rel_file = raw_file.replace(temp_dir, '').lstrip('/')
-                        line = int(m.group(4))
-                        check_name = m.group(6) or 'flutter_analyzer'
-                        issues.append(cls._create_issue(
-                            file_path=rel_file,
-                            line=line,
-                            severity=sev,
-                            check=check_name,
-                            message=msg
-                        ))
+                except subprocess.TimeoutExpired:
+                    return {'executed': False, 'passed': True, 'reason': 'flutter analyze timed out', 'issues': []}
+                except Exception as e:
+                    return {'executed': False, 'passed': True, 'reason': f'flutter analyze failed to run: {e}', 'issues': []}
 
-                    # Pattern 2: Dart analyze fallback format
-                    p2 = re.compile(r'^\s*(error|warning)\s+-\s+([^:]+):(\d+):(\d+)\s+-\s+(.+?)(?:\s+-\s+[a-zA-Z0-9_]+)?$', re.MULTILINE)
-                    for m in p2.finditer(stdout):
-                        sev = m.group(1).lower()
-                        raw_file = m.group(2).strip()
-                        rel_file = raw_file.replace(temp_dir, '').lstrip('/')
-                        line = int(m.group(3))
-                        msg = m.group(5).strip()
-                        issues.append(cls._create_issue(
-                            file_path=rel_file,
-                            line=line,
-                            severity=sev,
-                            check='dart_analyzer',
-                            message=msg
-                        ))
-                except Exception:
-                    pass
+                if res.returncode < 0:
+                    return {'executed': False, 'passed': True, 'reason': f'flutter analyze crashed with signal {-res.returncode}', 'issues': []}
+
+                stdout = res.stdout or ''
+                # Pattern 1: Flutter analyze standard output
+                p1 = re.compile(r'^\s*(error|warning|info)\s+[•-]\s+(.+?)\s+[•-]\s+([^:]+):(\d+):(\d+)(?:\s+[•-]\s+([a-zA-Z0-9_]+))?', re.MULTILINE)
+                for m in p1.finditer(stdout):
+                    sev = m.group(1).lower()
+                    if sev == 'info':
+                        continue
+                    msg = m.group(2).strip()
+                    raw_file = m.group(3).strip()
+                    rel_file = raw_file.replace(temp_dir, '').lstrip('/')
+                    line = int(m.group(4))
+                    check_name = m.group(6) or 'flutter_analyzer'
+                    issues.append(cls._create_issue(
+                        file_path=rel_file,
+                        line=line,
+                        severity=sev,
+                        check=check_name,
+                        message=msg
+                    ))
+
+                # Pattern 2: Dart analyze fallback format
+                p2 = re.compile(r'^\s*(error|warning)\s+-\s+([^:]+):(\d+):(\d+)\s+-\s+(.+?)(?:\s+-\s+[a-zA-Z0-9_]+)?$', re.MULTILINE)
+                for m in p2.finditer(stdout):
+                    sev = m.group(1).lower()
+                    raw_file = m.group(2).strip()
+                    rel_file = raw_file.replace(temp_dir, '').lstrip('/')
+                    line = int(m.group(3))
+                    msg = m.group(5).strip()
+                    issues.append(cls._create_issue(
+                        file_path=rel_file,
+                        line=line,
+                        severity=sev,
+                        check='dart_analyzer',
+                        message=msg
+                    ))
             elif dart_bin:
                 try:
                     res = subprocess.run(
@@ -227,23 +233,29 @@ class RuntimeVerifier:
                         timeout=20,
                         preexec_fn=cls._get_preexec_fn()
                     )
-                    stdout = res.stdout or ''
-                    pattern = re.compile(r'^\s*(error|warning)\s+-\s+([^:]+):(\d+):(\d+)\s+-\s+(.+?)(?:\s+-\s+[a-zA-Z0-9_]+)?$', re.MULTILINE)
-                    for m in pattern.finditer(stdout):
-                        sev = m.group(1).lower()
-                        raw_file = m.group(2).strip()
-                        rel_file = raw_file.replace(temp_dir, '').lstrip('/')
-                        line = int(m.group(3))
-                        msg = m.group(5).strip()
-                        issues.append(cls._create_issue(
-                            file_path=rel_file,
-                            line=line,
-                            severity=sev,
-                            check='dart_analyzer',
-                            message=msg
-                        ))
-                except Exception:
-                    pass
+                except subprocess.TimeoutExpired:
+                    return {'executed': False, 'passed': True, 'reason': 'dart analyze timed out', 'issues': []}
+                except Exception as e:
+                    return {'executed': False, 'passed': True, 'reason': f'dart analyze failed to run: {e}', 'issues': []}
+
+                if res.returncode < 0:
+                    return {'executed': False, 'passed': True, 'reason': f'dart analyze crashed with signal {-res.returncode}', 'issues': []}
+
+                stdout = res.stdout or ''
+                pattern = re.compile(r'^\s*(error|warning)\s+-\s+([^:]+):(\d+):(\d+)\s+-\s+(.+?)(?:\s+-\s+[a-zA-Z0-9_]+)?$', re.MULTILINE)
+                for m in pattern.finditer(stdout):
+                    sev = m.group(1).lower()
+                    raw_file = m.group(2).strip()
+                    rel_file = raw_file.replace(temp_dir, '').lstrip('/')
+                    line = int(m.group(3))
+                    msg = m.group(5).strip()
+                    issues.append(cls._create_issue(
+                        file_path=rel_file,
+                        line=line,
+                        severity=sev,
+                        check='dart_analyzer',
+                        message=msg
+                    ))
 
         err_count = sum(1 for i in issues if i['severity'] == 'error')
         warn_count = sum(1 for i in issues if i['severity'] == 'warning')
@@ -252,20 +264,21 @@ class RuntimeVerifier:
             'passed': err_count == 0,
             'error_count': err_count,
             'warning_count': warn_count,
-            'issues': issues
+            'issues': issues,
+            'tool': 'flutter analyze' if flutter_bin else 'dart analyze',
         }
 
     @classmethod
     def run_shell_verification(cls, files: dict) -> dict:
         """Runs syntax validation on runner bash scripts using bash -n."""
         import shutil
-        bash_bin = shutil.which('bash')
-        if not bash_bin:
-            return {'executed': False, 'passed': True, 'issues': []}
-
         sh_files = [p for p in files.keys() if p == 'run.sh' or p.endswith('.sh')]
         if not sh_files:
-            return {'executed': False, 'passed': True, 'issues': []}
+            return {'executed': False, 'passed': True, 'reason': 'No shell scripts', 'issues': []}
+
+        bash_bin = shutil.which('bash')
+        if not bash_bin:
+            return {'executed': False, 'passed': True, 'reason': 'bash not found', 'issues': []}
 
         issues = []
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -286,20 +299,26 @@ class RuntimeVerifier:
                         timeout=10,
                         preexec_fn=cls._get_preexec_fn()
                     )
-                    if res.returncode != 0:
-                        err = res.stderr or ''
-                        m = re.search(r'line\s+(\d+):\s*(.+)', err)
-                        line_no = int(m.group(1)) if m else 1
-                        msg = m.group(2).strip() if m else (err.strip().splitlines()[-1] if err.strip() else 'Bash syntax error')
-                        issues.append(cls._create_issue(
-                            file_path=p,
-                            line=line_no,
-                            severity='error',
-                            check='bash_syntax',
-                            message=f"Shell syntax error: {msg}"
-                        ))
-                except Exception:
-                    pass
+                except subprocess.TimeoutExpired:
+                    return {'executed': False, 'passed': True, 'reason': 'bash -n timed out', 'issues': []}
+                except Exception as e:
+                    return {'executed': False, 'passed': True, 'reason': f'bash -n failed to run: {e}', 'issues': []}
+
+                if res.returncode < 0:
+                    return {'executed': False, 'passed': True, 'reason': f'bash -n crashed with signal {-res.returncode}', 'issues': []}
+
+                if res.returncode != 0:
+                    err = res.stderr or ''
+                    m = re.search(r'line\s+(\d+):\s*(.+)', err)
+                    line_no = int(m.group(1)) if m else 1
+                    msg = m.group(2).strip() if m else (err.strip().splitlines()[-1] if err.strip() else 'Bash syntax error')
+                    issues.append(cls._create_issue(
+                        file_path=p,
+                        line=line_no,
+                        severity='error',
+                        check='bash_syntax',
+                        message=f"Shell syntax error: {msg}"
+                    ))
 
         err_count = sum(1 for i in issues if i['severity'] == 'error')
         return {
@@ -307,20 +326,21 @@ class RuntimeVerifier:
             'passed': err_count == 0,
             'error_count': err_count,
             'warning_count': 0,
-            'issues': issues
+            'issues': issues,
+            'tool': 'bash -n',
         }
 
     @classmethod
     def run_node_verification(cls, files: dict) -> dict:
         """Runs node --check syntax verification on JavaScript files."""
         import shutil
-        node_bin = shutil.which('node')
-        if not node_bin:
-            return {'executed': False, 'passed': True, 'issues': []}
-
         js_files = [p for p in files.keys() if p.endswith(('.js', '.cjs', '.mjs'))]
         if not js_files:
-            return {'executed': False, 'passed': True, 'issues': []}
+            return {'executed': False, 'passed': True, 'reason': 'No JavaScript files', 'issues': []}
+
+        node_bin = shutil.which('node')
+        if not node_bin:
+            return {'executed': False, 'passed': True, 'reason': 'node not found', 'issues': []}
 
         issues = []
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -340,27 +360,33 @@ class RuntimeVerifier:
                         timeout=10,
                         preexec_fn=cls._get_preexec_fn()
                     )
-                    if res.returncode != 0:
-                        err = res.stderr or ''
-                        m = re.search(r':(\d+)\n.*?\n\s*\^\s*\n+(?:[A-Za-z]+Error:\s*)?(.+)', err, re.DOTALL)
-                        if not m:
-                            m = re.search(r':(\d+)(?::\d+)?\s*\n.*?(SyntaxError:[^\n]+)', err)
-                        if not m:
-                            m = re.search(r':(\d+)', err)
-                            line_no = int(m.group(1)) if m else 1
-                            msg_line = err.strip().splitlines()[-1] if err.strip() else 'JavaScript syntax error'
-                        else:
-                            line_no = int(m.group(1))
-                            msg_line = m.group(2).strip().splitlines()[0] if len(m.groups()) > 1 and m.group(2) else 'SyntaxError'
-                        issues.append(cls._create_issue(
-                            file_path=p,
-                            line=line_no,
-                            severity='error',
-                            check='node_syntax',
-                            message=f"Node.js syntax check failed: {msg_line}"
-                        ))
-                except Exception:
-                    pass
+                except subprocess.TimeoutExpired:
+                    return {'executed': False, 'passed': True, 'reason': 'node --check timed out', 'issues': []}
+                except Exception as e:
+                    return {'executed': False, 'passed': True, 'reason': f'node --check failed to run: {e}', 'issues': []}
+
+                if res.returncode < 0:
+                    return {'executed': False, 'passed': True, 'reason': f'node --check crashed with signal {-res.returncode}', 'issues': []}
+
+                if res.returncode != 0:
+                    err = res.stderr or ''
+                    m = re.search(r':(\d+)\n.*?\n\s*\^\s*\n+(?:[A-Za-z]+Error:\s*)?(.+)', err, re.DOTALL)
+                    if not m:
+                        m = re.search(r':(\d+)(?::\d+)?\s*\n.*?(SyntaxError:[^\n]+)', err)
+                    if not m:
+                        m = re.search(r':(\d+)', err)
+                        line_no = int(m.group(1)) if m else 1
+                        msg_line = err.strip().splitlines()[-1] if err.strip() else 'JavaScript syntax error'
+                    else:
+                        line_no = int(m.group(1))
+                        msg_line = m.group(2).strip().splitlines()[0] if len(m.groups()) > 1 and m.group(2) else 'SyntaxError'
+                    issues.append(cls._create_issue(
+                        file_path=p,
+                        line=line_no,
+                        severity='error',
+                        check='node_syntax',
+                        message=f"Node.js syntax check failed: {msg_line}"
+                    ))
 
         err_count = sum(1 for i in issues if i['severity'] == 'error')
         return {
@@ -368,22 +394,23 @@ class RuntimeVerifier:
             'passed': err_count == 0,
             'error_count': err_count,
             'warning_count': 0,
-            'issues': issues
+            'issues': issues,
+            'tool': 'node --check',
         }
 
     @classmethod
     def run_c_cpp_verification(cls, files: dict) -> dict:
         """Runs gcc/g++ -fsyntax-only verification on C and C++ source files."""
         import shutil
-        gcc_bin = shutil.which('gcc')
-        gpp_bin = shutil.which('g++')
-        if not gcc_bin and not gpp_bin:
-            return {'executed': False, 'passed': True, 'issues': []}
-
         c_files = [p for p in files.keys() if p.endswith('.c')]
         cpp_files = [p for p in files.keys() if p.endswith(('.cpp', '.cc', '.cxx'))]
         if not c_files and not cpp_files:
-            return {'executed': False, 'passed': True, 'issues': []}
+            return {'executed': False, 'passed': True, 'reason': 'No C/C++ files', 'issues': []}
+
+        gcc_bin = shutil.which('gcc')
+        gpp_bin = shutil.which('g++')
+        if not gcc_bin and not gpp_bin:
+            return {'executed': False, 'passed': True, 'reason': 'gcc/g++ not found', 'issues': []}
 
         issues = []
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -409,10 +436,16 @@ class RuntimeVerifier:
                             timeout=15,
                             preexec_fn=cls._get_preexec_fn()
                         )
-                        if res.returncode != 0:
-                            cls._parse_gcc_output(res.stderr or '', p, issues)
-                    except Exception:
-                        pass
+                    except subprocess.TimeoutExpired:
+                        return {'executed': False, 'passed': True, 'reason': 'gcc -fsyntax-only timed out', 'issues': []}
+                    except Exception as e:
+                        return {'executed': False, 'passed': True, 'reason': f'gcc failed to run: {e}', 'issues': []}
+
+                    if res.returncode < 0:
+                        return {'executed': False, 'passed': True, 'reason': f'gcc crashed with signal {-res.returncode}', 'issues': []}
+
+                    if res.returncode != 0:
+                        cls._parse_gcc_output(res.stderr or '', p, issues)
 
             # Check C++ files
             compiler = gpp_bin or gcc_bin
@@ -428,10 +461,16 @@ class RuntimeVerifier:
                             timeout=15,
                             preexec_fn=cls._get_preexec_fn()
                         )
-                        if res.returncode != 0:
-                            cls._parse_gcc_output(res.stderr or '', p, issues)
-                    except Exception:
-                        pass
+                    except subprocess.TimeoutExpired:
+                        return {'executed': False, 'passed': True, 'reason': 'g++ -fsyntax-only timed out', 'issues': []}
+                    except Exception as e:
+                        return {'executed': False, 'passed': True, 'reason': f'g++ failed to run: {e}', 'issues': []}
+
+                    if res.returncode < 0:
+                        return {'executed': False, 'passed': True, 'reason': f'g++ crashed with signal {-res.returncode}', 'issues': []}
+
+                    if res.returncode != 0:
+                        cls._parse_gcc_output(res.stderr or '', p, issues)
 
         err_count = sum(1 for i in issues if i['severity'] == 'error')
         warn_count = sum(1 for i in issues if i['severity'] == 'warning')
@@ -440,7 +479,327 @@ class RuntimeVerifier:
             'passed': err_count == 0,
             'error_count': err_count,
             'warning_count': warn_count,
-            'issues': issues
+            'issues': issues,
+            'tool': 'gcc/g++ -fsyntax-only',
+        }
+
+    @classmethod
+    def run_php_verification(cls, files: dict) -> dict:
+        """Runs php -l syntax verification on PHP files (excluding *.blade.php)."""
+        import shutil
+        php_files = [
+            p for p in files.keys()
+            if p.lower().endswith('.php') and not p.lower().endswith('.blade.php')
+        ]
+        if not php_files:
+            return {'executed': False, 'passed': True, 'reason': 'No PHP files', 'issues': []}
+
+        php_bin = shutil.which('php')
+        if not php_bin:
+            return {'executed': False, 'passed': True, 'reason': 'php not found', 'issues': []}
+
+        issues = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for p in php_files:
+                fp = os.path.join(temp_dir, p)
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                with open(fp, 'w', encoding='utf-8') as f:
+                    f.write(files[p])
+
+            for p in php_files:
+                fp = os.path.join(temp_dir, p)
+                try:
+                    res = subprocess.run(
+                        [php_bin, '-l', fp],
+                        cwd=temp_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        preexec_fn=cls._get_preexec_fn()
+                    )
+                except subprocess.TimeoutExpired:
+                    return {'executed': False, 'passed': True, 'reason': 'php -l timed out', 'issues': []}
+                except Exception as e:
+                    return {'executed': False, 'passed': True, 'reason': f'php -l failed to run: {e}', 'issues': []}
+
+                if res.returncode < 0:
+                    return {'executed': False, 'passed': True, 'reason': f'php -l crashed with signal {-res.returncode}', 'issues': []}
+
+                if res.returncode != 0:
+                    combined = ((res.stderr or '') + '\n' + (res.stdout or '')).strip()
+                    m = re.search(r'(?:Parse|Fatal)\s+error:\s*(.+?)\s+in\s+.+?\s+on\s+line\s+(\d+)', combined)
+                    if m:
+                        msg = m.group(1).strip()
+                        line_no = int(m.group(2))
+                    else:
+                        line_no = 1
+                        msg = combined.splitlines()[0] if combined else 'PHP syntax error'
+                    issues.append(cls._create_issue(
+                        file_path=p,
+                        line=line_no,
+                        severity='error',
+                        check='php_syntax',
+                        message=f"PHP syntax error: {msg}"
+                    ))
+
+        err_count = sum(1 for i in issues if i['severity'] == 'error')
+        return {
+            'executed': True,
+            'passed': err_count == 0,
+            'error_count': err_count,
+            'warning_count': 0,
+            'issues': issues,
+            'tool': 'php -l',
+        }
+
+    @classmethod
+    def run_ruby_verification(cls, files: dict) -> dict:
+        """Runs ruby -c syntax verification on Ruby files."""
+        import shutil
+        rb_files = [p for p in files.keys() if p.lower().endswith('.rb')]
+        if not rb_files:
+            return {'executed': False, 'passed': True, 'reason': 'No Ruby files', 'issues': []}
+
+        ruby_bin = shutil.which('ruby')
+        if not ruby_bin:
+            return {'executed': False, 'passed': True, 'reason': 'ruby not found', 'issues': []}
+
+        issues = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for p in rb_files:
+                fp = os.path.join(temp_dir, p)
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                with open(fp, 'w', encoding='utf-8') as f:
+                    f.write(files[p])
+
+            for p in rb_files:
+                fp = os.path.join(temp_dir, p)
+                try:
+                    res = subprocess.run(
+                        [ruby_bin, '-c', fp],
+                        cwd=temp_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        preexec_fn=cls._get_preexec_fn()
+                    )
+                except subprocess.TimeoutExpired:
+                    return {'executed': False, 'passed': True, 'reason': 'ruby -c timed out', 'issues': []}
+                except Exception as e:
+                    return {'executed': False, 'passed': True, 'reason': f'ruby -c failed to run: {e}', 'issues': []}
+
+                if res.returncode < 0:
+                    return {'executed': False, 'passed': True, 'reason': f'ruby -c crashed with signal {-res.returncode}', 'issues': []}
+
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or '').strip()
+                    m = re.search(r':(\d+):\s*(.+)', err)
+                    line_no = int(m.group(1)) if m else 1
+                    msg = m.group(2).strip() if m else (err.splitlines()[0] if err else 'Ruby syntax error')
+                    issues.append(cls._create_issue(
+                        file_path=p,
+                        line=line_no,
+                        severity='error',
+                        check='ruby_syntax',
+                        message=f"Ruby syntax error: {msg}"
+                    ))
+
+        err_count = sum(1 for i in issues if i['severity'] == 'error')
+        return {
+            'executed': True,
+            'passed': err_count == 0,
+            'error_count': err_count,
+            'warning_count': 0,
+            'issues': issues,
+            'tool': 'ruby -c',
+        }
+
+    @classmethod
+    def run_go_verification(cls, files: dict) -> dict:
+        """Runs gofmt -e syntax verification on Go files without executing code."""
+        import shutil
+        go_files = [p for p in files.keys() if p.lower().endswith('.go')]
+        if not go_files:
+            return {'executed': False, 'passed': True, 'reason': 'No Go files', 'issues': []}
+
+        gofmt_bin = shutil.which('gofmt')
+        if not gofmt_bin:
+            return {'executed': False, 'passed': True, 'reason': 'gofmt not found', 'issues': []}
+
+        issues = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for p in go_files:
+                fp = os.path.join(temp_dir, p)
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                with open(fp, 'w', encoding='utf-8') as f:
+                    f.write(files[p])
+
+            for p in go_files:
+                fp = os.path.join(temp_dir, p)
+                try:
+                    res = subprocess.run(
+                        [gofmt_bin, '-e', fp],
+                        cwd=temp_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        preexec_fn=cls._get_preexec_fn()
+                    )
+                except subprocess.TimeoutExpired:
+                    return {'executed': False, 'passed': True, 'reason': 'gofmt -e timed out', 'issues': []}
+                except Exception as e:
+                    return {'executed': False, 'passed': True, 'reason': f'gofmt -e failed to run: {e}', 'issues': []}
+
+                if res.returncode < 0:
+                    return {'executed': False, 'passed': True, 'reason': f'gofmt -e crashed with signal {-res.returncode}', 'issues': []}
+
+                if res.returncode != 0:
+                    err = (res.stderr or '').strip()
+                    matched = False
+                    for line in err.splitlines():
+                        m = re.match(r'^.+?:(\d+):(?:\d+:)?\s*(.+)$', line)
+                        if m:
+                            matched = True
+                            issues.append(cls._create_issue(
+                                file_path=p,
+                                line=int(m.group(1)),
+                                severity='error',
+                                check='go_syntax',
+                                message=f"Go syntax error: {m.group(2).strip()}"
+                            ))
+                    if not matched:
+                        issues.append(cls._create_issue(
+                            file_path=p,
+                            line=1,
+                            severity='error',
+                            check='go_syntax',
+                            message=f"Go syntax error: {err.splitlines()[0] if err else 'invalid syntax'}"
+                        ))
+
+        err_count = sum(1 for i in issues if i['severity'] == 'error')
+        return {
+            'executed': True,
+            'passed': err_count == 0,
+            'error_count': err_count,
+            'warning_count': 0,
+            'issues': issues,
+            'tool': 'gofmt -e',
+        }
+
+    _JAVA_EXTERNAL_DEP_ERROR_PATTERNS = (
+        re.compile(r'package\s+.+\s+does\s+not\s+exist', re.IGNORECASE),
+        re.compile(r'cannot\s+find\s+symbol', re.IGNORECASE),
+        re.compile(r'cannot\s+access\s+', re.IGNORECASE),
+        re.compile(r'class\s+file\s+for\s+.+\s+not\s+found', re.IGNORECASE),
+        re.compile(r'method\s+does\s+not\s+override\s+or\s+implement', re.IGNORECASE),
+        re.compile(r'static\s+import\s+only\s+from\s+classes\s+and\s+interfaces', re.IGNORECASE),
+        re.compile(r'interface\s+expected\s+here', re.IGNORECASE),
+        re.compile(r'cannot\s+inherit\s+from', re.IGNORECASE),
+        re.compile(r'no\s+suitable\s+(?:method|constructor)\s+found', re.IGNORECASE),
+        re.compile(r'incompatible\s+types', re.IGNORECASE),
+        re.compile(r'cannot\s+be\s+applied\s+to\s+given\s+types', re.IGNORECASE),
+        re.compile(r'annotation\s+type\s+not\s+applicable', re.IGNORECASE),
+        re.compile(r'unreported\s+exception', re.IGNORECASE),
+        re.compile(r'bad\s+operand\s+types', re.IGNORECASE),
+        re.compile(r'cannot\s+be\s+dereferenced', re.IGNORECASE),
+        re.compile(r'is\s+not\s+abstract\s+and\s+does\s+not\s+override', re.IGNORECASE),
+    )
+
+    @classmethod
+    def _java_has_external_imports(cls, files: dict, java_files: list) -> bool:
+        if any(p.lower() in ('pom.xml', 'build.gradle', 'build.gradle.kts') for p in files):
+            return True
+        local_packages = set()
+        for p in java_files:
+            m = re.search(r'^\s*package\s+([\w.]+)\s*;', files[p], re.MULTILINE)
+            if m:
+                local_packages.add(m.group(1))
+        for p in java_files:
+            for m in re.finditer(r'^\s*import\s+(?:static\s+)?([\w.]+)\s*;', files[p], re.MULTILINE):
+                imp = m.group(1)
+                if imp.startswith(('java.', 'javax.')):
+                    continue
+                if any(imp == lp or imp.startswith(lp + '.') for lp in local_packages):
+                    continue
+                return True
+        return False
+
+    @classmethod
+    def run_java_verification(cls, files: dict) -> dict:
+        """
+        Runs javac -proc:none with output in a temp directory (never runs generated code).
+        If the project imports external libraries, ignores 'package does not exist',
+        'cannot find symbol', and cascading type errors while still reporting syntax errors.
+        """
+        import shutil
+        java_files = [p for p in files.keys() if p.lower().endswith('.java')]
+        if not java_files:
+            return {'executed': False, 'passed': True, 'reason': 'No Java files', 'issues': []}
+
+        javac_bin = shutil.which('javac')
+        if not javac_bin:
+            return {'executed': False, 'passed': True, 'reason': 'javac not found', 'issues': []}
+
+        has_external = cls._java_has_external_imports(files, java_files)
+        issues = []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out_dir = os.path.join(temp_dir, '_javac_out')
+            os.makedirs(out_dir, exist_ok=True)
+            abs_java_paths = []
+            for p in java_files:
+                fp = os.path.join(temp_dir, p)
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                with open(fp, 'w', encoding='utf-8') as f:
+                    f.write(files[p])
+                abs_java_paths.append(fp)
+
+            try:
+                res = subprocess.run(
+                    [javac_bin, '-proc:none', '-d', out_dir, *abs_java_paths],
+                    cwd=temp_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                    preexec_fn=cls._get_preexec_fn()
+                )
+            except subprocess.TimeoutExpired:
+                return {'executed': False, 'passed': True, 'reason': 'javac timed out', 'issues': []}
+            except Exception as e:
+                return {'executed': False, 'passed': True, 'reason': f'javac failed to run: {e}', 'issues': []}
+
+            if res.returncode < 0:
+                return {'executed': False, 'passed': True, 'reason': f'javac crashed with signal {-res.returncode}', 'issues': []}
+
+            if res.returncode != 0:
+                stderr = res.stderr or ''
+                pat = re.compile(r'^(.+?\.java):(\d+):\s*(error|warning):\s*(.+)$', re.MULTILINE)
+                for m in pat.finditer(stderr):
+                    raw_path = m.group(1).strip()
+                    rel_path = os.path.relpath(raw_path, temp_dir) if os.path.isabs(raw_path) else raw_path
+                    rel_path = rel_path.replace('\\', '/').lstrip('./')
+                    line_no = int(m.group(2))
+                    sev = m.group(3).lower()
+                    msg = m.group(4).strip()
+                    if has_external and any(rx.search(msg) for rx in cls._JAVA_EXTERNAL_DEP_ERROR_PATTERNS):
+                        continue
+                    issues.append(cls._create_issue(
+                        file_path=rel_path,
+                        line=line_no,
+                        severity=sev,
+                        check='javac',
+                        message=f"Java {sev}: {msg}"
+                    ))
+
+        err_count = sum(1 for i in issues if i['severity'] == 'error')
+        warn_count = sum(1 for i in issues if i['severity'] == 'warning')
+        return {
+            'executed': True,
+            'passed': err_count == 0,
+            'error_count': err_count,
+            'warning_count': warn_count,
+            'issues': issues,
+            'tool': 'javac -proc:none',
         }
 
     @classmethod
@@ -463,7 +822,7 @@ class RuntimeVerifier:
         """Runs python -m py_compile / compileall syntax verification on Python files."""
         py_files = [p for p in files.keys() if p.endswith('.py')]
         if not py_files:
-            return {'executed': False, 'passed': True, 'issues': []}
+            return {'executed': False, 'passed': True, 'reason': 'No Python files', 'issues': []}
 
         issues = []
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -482,25 +841,31 @@ class RuntimeVerifier:
                     timeout=15,
                     preexec_fn=cls._get_preexec_fn()
                 )
-                if res.returncode != 0:
-                    output = (res.stderr or '') + (res.stdout or '')
-                    err_lines = output.splitlines()
-                    for idx, el in enumerate(err_lines):
-                        m = re.search(r'File ["\'](.*?)["\'], line (\d+)', el)
-                        if m:
-                            raw_path = m.group(1)
-                            rel_p = raw_path.replace(temp_dir, '').lstrip('/')
-                            line = int(m.group(2))
-                            msg = err_lines[idx + 1].strip() if idx + 1 < len(err_lines) else 'SyntaxError'
-                            issues.append(cls._create_issue(
-                                file_path=rel_p,
-                                line=line,
-                                severity='error',
-                                check='python_syntax',
-                                message=f"Python syntax error: {msg}"
-                            ))
-            except Exception:
-                pass
+            except subprocess.TimeoutExpired:
+                return {'executed': False, 'passed': True, 'reason': 'python compileall timed out', 'issues': []}
+            except Exception as e:
+                return {'executed': False, 'passed': True, 'reason': f'python compileall failed to run: {e}', 'issues': []}
+
+            if res.returncode < 0:
+                return {'executed': False, 'passed': True, 'reason': f'python compileall crashed with signal {-res.returncode}', 'issues': []}
+
+            if res.returncode != 0:
+                output = (res.stderr or '') + (res.stdout or '')
+                err_lines = output.splitlines()
+                for idx, el in enumerate(err_lines):
+                    m = re.search(r'File ["\'](.*?)["\'], line (\d+)', el)
+                    if m:
+                        raw_path = m.group(1)
+                        rel_p = raw_path.replace(temp_dir, '').lstrip('/')
+                        line = int(m.group(2))
+                        msg = err_lines[idx + 1].strip() if idx + 1 < len(err_lines) else 'SyntaxError'
+                        issues.append(cls._create_issue(
+                            file_path=rel_p,
+                            line=line,
+                            severity='error',
+                            check='python_syntax',
+                            message=f"Python syntax error: {msg}"
+                        ))
 
         err_count = sum(1 for i in issues if i['severity'] == 'error')
         return {
@@ -508,7 +873,8 @@ class RuntimeVerifier:
             'passed': err_count == 0,
             'error_count': err_count,
             'warning_count': 0,
-            'issues': issues
+            'issues': issues,
+            'tool': 'python -m compileall',
         }
 
     @classmethod
@@ -520,39 +886,64 @@ class RuntimeVerifier:
         UniversalProjectHarmonizer.harmonize(files)
         all_compiler_issues = []
         any_executed = False
+        compiler_checked_languages = {}
+        compiler_skipped_languages = {}
         logger.info("[RUNTIME VERIFIER] Inspecting %d files for native compiler / syntax checks...", len(files))
+
+        def _record(lang_label: str, res: dict, default_tool: str):
+            nonlocal any_executed
+            if res.get('executed'):
+                any_executed = True
+                compiler_checked_languages[lang_label] = res.get('tool', default_tool)
+                all_compiler_issues.extend(res.get('issues', []))
+            elif res.get('reason'):
+                compiler_skipped_languages[lang_label] = res['reason']
 
         # 1. Shell runner script syntax check (bash -n)
         if any(p == 'run.sh' or p.endswith('.sh') for p in files):
             logger.info("[SHELL CHECK] Running 'bash -n' syntax analysis on runner scripts...")
-            shell_res = cls.run_shell_verification(files)
-            if shell_res.get('executed'):
-                any_executed = True
-                all_compiler_issues.extend(shell_res.get('issues', []))
+            _record('Shell', cls.run_shell_verification(files), 'bash -n')
 
         # 2. Dart / Flutter compiler analyze
         if any(p.endswith('.dart') for p in files):
             logger.info("[DART/FLUTTER CHECK] Running native analyzer on Dart files...")
-            dart_res = cls.run_dart_verification(files)
-            if dart_res.get('executed'):
-                any_executed = True
-                all_compiler_issues.extend(dart_res.get('issues', []))
+            _record('Dart/Flutter', cls.run_dart_verification(files), 'flutter/dart analyze')
 
         # 3. Node.js JavaScript syntax check (node --check)
         if any(p.endswith(('.js', '.cjs', '.mjs')) for p in files):
             logger.info("[NODE CHECK] Running 'node --check' syntax validation...")
-            node_res = cls.run_node_verification(files)
-            if node_res.get('executed'):
-                any_executed = True
-                all_compiler_issues.extend(node_res.get('issues', []))
+            _record('JavaScript', cls.run_node_verification(files), 'node --check')
 
         # 4. GCC / G++ C/C++ syntax check (gcc/g++ -fsyntax-only)
-        if any(p.endswith(('.c', '.cpp', '.cc', '.cxx')) for p in files):
+        has_c = any(p.endswith('.c') for p in files)
+        has_cpp = any(p.endswith(('.cpp', '.cc', '.cxx')) for p in files)
+        if has_c or has_cpp:
             logger.info("[C/C++ CHECK] Running 'gcc/g++ -fsyntax-only' validation...")
             c_res = cls.run_c_cpp_verification(files)
-            if c_res.get('executed'):
-                any_executed = True
-                all_compiler_issues.extend(c_res.get('issues', []))
+            if has_c:
+                _record('C', c_res, 'gcc -fsyntax-only')
+            if has_cpp:
+                _record('C++', c_res, 'g++ -fsyntax-only')
+
+        # 5. PHP syntax check (php -l, excluding *.blade.php)
+        if any(p.lower().endswith('.php') and not p.lower().endswith('.blade.php') for p in files):
+            logger.info("[PHP CHECK] Running 'php -l' syntax validation...")
+            _record('PHP', cls.run_php_verification(files), 'php -l')
+
+        # 6. Ruby syntax check (ruby -c)
+        if any(p.lower().endswith('.rb') for p in files):
+            logger.info("[RUBY CHECK] Running 'ruby -c' syntax validation...")
+            _record('Ruby', cls.run_ruby_verification(files), 'ruby -c')
+
+        # 7. Go syntax check (gofmt -e)
+        if any(p.lower().endswith('.go') for p in files):
+            logger.info("[GO CHECK] Running 'gofmt -e' syntax validation...")
+            _record('Go', cls.run_go_verification(files), 'gofmt -e')
+
+        # 8. Java syntax/compiler check (javac -proc:none)
+        if any(p.lower().endswith('.java') for p in files):
+            logger.info("[JAVA CHECK] Running 'javac -proc:none' validation...")
+            _record('Java', cls.run_java_verification(files), 'javac -proc:none')
 
         compiler_errors = sum(1 for i in all_compiler_issues if i['severity'] == 'error')
         if compiler_errors > 0:
@@ -566,7 +957,9 @@ class RuntimeVerifier:
                 'passed': False,
                 'error_count': compiler_errors,
                 'warning_count': compiler_warns,
-                'issues': all_compiler_issues
+                'issues': all_compiler_issues,
+                'compiler_checked_languages': compiler_checked_languages,
+                'compiler_skipped_languages': compiler_skipped_languages,
             }
 
         # Check Python runtime / compilation permissions
@@ -580,7 +973,9 @@ class RuntimeVerifier:
                     'reason': 'Guarded compiler syntax checks passed' if any_executed else 'Runtime checks disabled',
                     'error_count': 0,
                     'warning_count': sum(1 for i in all_compiler_issues if i['severity'] == 'warning'),
-                    'issues': all_compiler_issues
+                    'issues': all_compiler_issues,
+                    'compiler_checked_languages': compiler_checked_languages,
+                    'compiler_skipped_languages': compiler_skipped_languages,
                 }
 
             if user is not None and not (getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False)):
@@ -590,13 +985,15 @@ class RuntimeVerifier:
                     'reason': 'Guarded compiler syntax checks passed' if any_executed else 'Runtime checks restricted to staff users',
                     'error_count': 0,
                     'warning_count': sum(1 for i in all_compiler_issues if i['severity'] == 'warning'),
-                    'issues': all_compiler_issues
+                    'issues': all_compiler_issues,
+                    'compiler_checked_languages': compiler_checked_languages,
+                    'compiler_skipped_languages': compiler_skipped_languages,
                 }
 
             # Python syntax compilation (compileall)
             py_res = cls.run_python_syntax_verification(files)
+            _record('Python', py_res, 'python -m compileall')
             if py_res.get('executed') and py_res.get('issues'):
-                all_compiler_issues.extend(py_res.get('issues', []))
                 compiler_errors = sum(1 for i in all_compiler_issues if i['severity'] == 'error')
                 if compiler_errors > 0:
                     return {
@@ -604,7 +1001,9 @@ class RuntimeVerifier:
                         'passed': False,
                         'error_count': compiler_errors,
                         'warning_count': sum(1 for i in all_compiler_issues if i['severity'] == 'warning'),
-                        'issues': all_compiler_issues
+                        'issues': all_compiler_issues,
+                        'compiler_checked_languages': compiler_checked_languages,
+                        'compiler_skipped_languages': compiler_skipped_languages,
                     }
         else:
             # Non-python project with no compiler errors
@@ -615,8 +1014,20 @@ class RuntimeVerifier:
                     'reason': 'Guarded compiler syntax checks passed',
                     'error_count': 0,
                     'warning_count': sum(1 for i in all_compiler_issues if i['severity'] == 'warning'),
-                    'issues': all_compiler_issues
+                    'issues': all_compiler_issues,
+                    'compiler_checked_languages': compiler_checked_languages,
+                    'compiler_skipped_languages': compiler_skipped_languages,
                 }
+            return {
+                'executed': False,
+                'passed': True,
+                'reason': '; '.join(f"{k}: {v}" for k, v in compiler_skipped_languages.items()) if compiler_skipped_languages else 'No native compiler ran',
+                'error_count': 0,
+                'warning_count': 0,
+                'issues': [],
+                'compiler_checked_languages': compiler_checked_languages,
+                'compiler_skipped_languages': compiler_skipped_languages,
+            }
 
         # Check for missing packages
         missing_pkg = cls._check_missing_packages(files, plan_data)
@@ -627,7 +1038,9 @@ class RuntimeVerifier:
                 'reason': f"runtime checks skipped: requires {missing_pkg}",
                 'error_count': 0,
                 'warning_count': 0,
-                'issues': []
+                'issues': [],
+                'compiler_checked_languages': compiler_checked_languages,
+                'compiler_skipped_languages': compiler_skipped_languages,
             }
 
         workspace_root = getattr(settings, 'RUNTIME_CHECKS_WORKSPACE_ROOT', None)
@@ -716,13 +1129,17 @@ class RuntimeVerifier:
 
         error_count = sum(1 for i in issues if i['severity'] == 'error')
         warning_count = sum(1 for i in issues if i['severity'] == 'warning')
+        if has_python and 'Python' not in compiler_checked_languages:
+            compiler_checked_languages['Python'] = 'python runtime'
 
         return {
             'executed': True,
             'passed': error_count == 0,
             'error_count': error_count,
             'warning_count': warning_count,
-            'issues': issues
+            'issues': issues,
+            'compiler_checked_languages': compiler_checked_languages,
+            'compiler_skipped_languages': compiler_skipped_languages,
         }
 
     @classmethod

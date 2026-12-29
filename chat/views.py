@@ -466,20 +466,19 @@ def _handle_module_edit(session, user_content, summary, existing_files, provider
 
         err_cnt = final_verif.get('error_count', 0)
         warn_cnt = final_verif.get('warning_count', 0)
-        
-        if err_cnt == 0:
-            status_text = "**All compiler and static checks passed with 0 errors.**"
-        else:
-            status_text = f"Compiler checks report {err_cnt} error(s) remaining."
+        honest_summary = repair_res.get('honest_message') or (
+            f"Compiler checks report {err_cnt} error(s) remaining." if err_cnt else "Project files inspected."
+        )
 
         file_list_str = "\n".join([f"- `{p}`" for p in modified_paths]) if modified_paths else "All files inspected and harmonized."
+        heading = "### Codebase Repair Completed" if err_cnt == 0 else "### Codebase Repair Needs Attention"
 
         return (
-            f"### Codebase Repaired and Verified\n\n"
-            f"I have inspected the project and resolved the reported issues across all files:\n\n"
+            f"{heading}\n\n"
+            f"I have inspected the project and applied updates across:\n\n"
             f"{file_list_str}\n\n"
-            f"**Verification Status**: {status_text} ({warn_cnt} warnings)\n\n"
-            f"The codebase is fully up to date. You can re-run `./run.sh` or download the updated ZIP anytime."
+            f"{honest_summary}\n\n"
+            f"You can re-run `./run.sh` or download the updated ZIP anytime."
         )
     else:
         source_pfs = [pf for pf in existing_files if not pf.path.endswith(('.sh', '.bat', '.gitignore', '.gitkeep', '.md', '.yaml', '.yml'))]
