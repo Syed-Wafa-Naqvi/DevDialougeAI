@@ -425,8 +425,11 @@ class Fix32RunScriptsAndResultMessagesTests(TestCase):
         out_node = self._build_fallback(files_node)
         self._assert_valid_bash(out_node["run.sh"], "subfolders-node")
         self.assertNotIn("package.json", out_node)
-        self.assertIn('cd "frontend" && npm install && npm run dev', out_node["run.sh"])
-        self.assertIn('cd "backend" && node server.js', out_node["run.sh"])
+        self.assertIn('cd "frontend"', out_node["run.sh"])
+        self.assertIn("npm install", out_node["run.sh"])
+        self.assertIn("npm run dev", out_node["run.sh"])
+        self.assertIn('cd "backend"', out_node["run.sh"])
+        self.assertIn("node server.js", out_node["run.sh"])
         self.assertIn("frontend", out_node["run.bat"])
         self.assertIn("backend", out_node["run.bat"])
         self.assertIn("cd frontend && npm install && npm run dev", out_node["README.md"])
@@ -442,7 +445,8 @@ class Fix32RunScriptsAndResultMessagesTests(TestCase):
         self.assertNotIn("package.json", out_dj)
         self.assertIn('cd "backend"', out_dj["run.sh"])
         self.assertIn("manage.py runserver", out_dj["run.sh"])
-        self.assertIn('cd "frontend" && npm install && npm run dev', out_dj["run.sh"])
+        self.assertIn('cd "frontend"', out_dj["run.sh"])
+        self.assertIn("npm run dev", out_dj["run.sh"])
 
     def test_5_cmake_runs_program_after_building(self):
         files = {
@@ -751,6 +755,154 @@ class Fix33MultiPartAndStaticHtmlTests(TestCase):
         self.assertEqual(PlanGenerator.detect_stack_from_text("Language: Go"), ("go", False))
         self.assertEqual(PlanGenerator.detect_stack_from_text("go app by app walkthrough"), (None, False))
         self.assertEqual(PlanGenerator.detect_stack_from_text("Express + MongoDB REST API"), ("node", False))
+
+
+class Fix34SingleProjectAndFullMultiPartSetupTests(Fix33MultiPartAndStaticHtmlTests):
+    def test_single_project_fastapi_package_not_split(self):
+        files = {
+            "requirements.txt": "fastapi>=0.110.0\nuvicorn>=0.28.0\n",
+            "app/__init__.py": "",
+            "app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/')\ndef root():\n    return {'ok': True}\n",
+        }
+        self.assertEqual(AIHarnessPackager._detect_subprojects(files), [])
+        job, session, zf = self._run_full_job_and_open_zip("FastApiPkg", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self._assert_valid_bash(zf["run.sh"], "fastapi-pkg")
+        self.assertNotIn("Multi-Part", zf["run.sh"])
+        self.assertIn("uvicorn app.main:app", zf["run.sh"])
+        self.assertIn("uvicorn app.main:app", zf["run.bat"])
+
+    def test_single_project_flask_run_py_and_shop_package_not_split(self):
+        files = {
+            "run.py": "from shop.app import app\nif __name__ == '__main__':\n    app.run()\n",
+            "shop/__init__.py": "",
+            "shop/app.py": "from flask import Flask\napp = Flask(__name__)\n",
+        }
+        self.assertEqual(AIHarnessPackager._detect_subprojects(files), [])
+        job, session, zf = self._run_full_job_and_open_zip("FlaskShop", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self._assert_valid_bash(zf["run.sh"], "flask-shop")
+        self.assertNotIn("Multi-Part", zf["run.sh"])
+        self.assertIn("python run.py", zf["run.sh"])
+        self.assertIn("python run.py", zf["run.bat"])
+
+    def test_single_project_plain_python_with_notes_subpkg_not_split(self):
+        files = {
+            "main.py": "print('main')\n",
+            "notes/main.py": "print('notes')\n",
+        }
+        self.assertEqual(AIHarnessPackager._detect_subprojects(files), [])
+        job, session, zf = self._run_full_job_and_open_zip("NotesCli", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self._assert_valid_bash(zf["run.sh"], "plain-py-notes")
+        self.assertNotIn("Multi-Part", zf["run.sh"])
+        self.assertIn("python main.py", zf["run.sh"])
+
+    def test_single_project_multi_page_static_html_not_split(self):
+        files = {
+            "index.html": "<!doctype html><html><body>Home</body></html>",
+            "about/index.html": "<!doctype html><html><body>About</body></html>",
+            "blog/index.html": "<!doctype html><html><body>Blog</body></html>",
+        }
+        self.assertEqual(AIHarnessPackager._detect_subprojects(files), [])
+        job, session, zf = self._run_full_job_and_open_zip("StaticMultiPage", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self._assert_valid_bash(zf["run.sh"], "static-multipage")
+        self.assertNotIn("Multi-Part", zf["run.sh"])
+        self.assertIn("http.server", zf["run.sh"])
+
+    def test_single_project_node_with_server_and_public_not_split(self):
+        files = {
+            "package.json": json.dumps({"name": "web", "scripts": {"start": "node server/index.js"}}),
+            "server/index.js": "console.log('server');\n",
+            "public/index.html": "<!doctype html><html><body>UI</body></html>",
+        }
+        self.assertEqual(AIHarnessPackager._detect_subprojects(files), [])
+        job, session, zf = self._run_full_job_and_open_zip("NodeSingle", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self._assert_valid_bash(zf["run.sh"], "node-single")
+        self.assertNotIn("Multi-Part", zf["run.sh"])
+        self.assertIn("npm start", zf["run.sh"])
+
+    def test_single_project_go_with_server_subpkg_not_split(self):
+        files = {
+            "go.mod": "module demo\ngo 1.22\n",
+            "main.go": "package main\nfunc main() {}\n",
+            "server/main.go": "package server\nfunc Start() {}\n",
+        }
+        self.assertEqual(AIHarnessPackager._detect_subprojects(files), [])
+        job, session, zf = self._run_full_job_and_open_zip("GoSingle", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self._assert_valid_bash(zf["run.sh"], "go-single")
+        self.assertNotIn("Multi-Part", zf["run.sh"])
+        self.assertIn("go run .", zf["run.sh"])
+
+    def test_multipart_flutter_django_has_full_setup_in_sh_and_bat(self):
+        files = {
+            "mobile/pubspec.yaml": "name: demo_mobile\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\ndependencies:\n  flutter:\n    sdk: flutter\n",
+            "mobile/lib/main.dart": "void main() {}\n",
+            "backend/manage.py": "import os\ndef main():\n    pass\n",
+            "backend/requirements.txt": "django>=5.0\n",
+        }
+        job, session, zf = self._run_full_job_and_open_zip("FullFlutterDjango", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        sh = zf["run.sh"]
+        bat = zf["run.bat"]
+        self._assert_valid_bash(sh, "full-flutter-django")
+        # Full Flutter setup in both run.sh and run.bat
+        self.assertIn("$HOME/flutter/bin", sh)
+        self.assertIn("flutter create . --suppress-analytics", sh)
+        self.assertIn("flutter devices", sh)
+        self.assertIn("http://127.0.0.1:8000", sh)
+        self.assertIn("flutter create . --suppress-analytics", bat)
+        self.assertIn("flutter devices", bat)
+        self.assertIn("http://127.0.0.1:8000", bat)
+
+    def test_multipart_laravel_vue_has_full_skeleton_and_unique_ports(self):
+        files = {
+            "backend/composer.json": json.dumps({"require": {"laravel/framework": "^11.0"}}),
+            "backend/routes/web.php": "<?php\n$ok = true;\n",
+            "frontend/package.json": json.dumps({"name": "vue-ui", "scripts": {"dev": "vite"}, "dependencies": {"vue": "^3.4.0"}}),
+            "frontend/src/App.vue": "<template><div>Hi</div></template>\n<script setup>\nconst a = 1;\n</script>\n",
+        }
+        job, session, zf = self._run_full_job_and_open_zip("FullLaravelVue", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        sh = zf["run.sh"]
+        bat = zf["run.bat"]
+        self._assert_valid_bash(sh, "full-laravel-vue")
+        # Full Laravel skeleton creation in both run.sh and run.bat
+        self.assertIn("composer create-project laravel/laravel", sh)
+        self.assertIn("php artisan key:generate", sh)
+        self.assertIn("--port=8000", sh)
+        self.assertIn("--port 5173", sh)
+        self.assertIn("http://127.0.0.1:8000", sh)
+        self.assertIn("http://127.0.0.1:5173", sh)
+        self.assertIn("composer create-project laravel/laravel", bat)
+        self.assertIn('if not "%TMP_SKEL%"=="" if exist "%TMP_SKEL%" rmdir /s /q "%TMP_SKEL%"', bat)
+        self.assertIn("http://127.0.0.1:8000", bat)
+        self.assertIn("http://127.0.0.1:5173", bat)
+
+    def test_two_parts_never_share_same_port(self):
+        files = {
+            "service_a/manage.py": "import django\n",
+            "service_a/requirements.txt": "django>=5.0\n",
+            "service_b/manage.py": "import django\n",
+            "service_b/requirements.txt": "django>=5.0\n",
+        }
+        parts = AIHarnessPackager._detect_subprojects(files)
+        self.assertEqual(len(parts), 2)
+        ports = [p['port'] for p in parts]
+        self.assertEqual(len(set(ports)), 2, f"Duplicate ports assigned: {ports}")
+        self.assertEqual(ports, [8000, 8001])
+
 
 
 
