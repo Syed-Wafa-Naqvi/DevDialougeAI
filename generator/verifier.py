@@ -1193,8 +1193,8 @@ class StaticVerifier:
                     message=f"Runner script '{file_path}' has unclosed quote literals."
                 ))
 
-            # Referenced targets check
-            if 'python manage.py' in content and 'manage.py' not in files:
+            # Referenced targets check (support root or subfolder manifests)
+            if 'python manage.py' in content and not any(p == 'manage.py' or p.endswith('/manage.py') for p in files):
                 issues.append(cls._create_issue(
                     file_path=file_path,
                     line=1,
@@ -1203,7 +1203,7 @@ class StaticVerifier:
                     message=f"Runner script '{file_path}' runs 'manage.py', but 'manage.py' is missing from project files."
                 ))
             if 'flutter run' in content or 'flutter test' in content:
-                if 'pubspec.yaml' not in files:
+                if not any(p == 'pubspec.yaml' or p.endswith('/pubspec.yaml') for p in files):
                     issues.append(cls._create_issue(
                         file_path=file_path,
                         line=1,

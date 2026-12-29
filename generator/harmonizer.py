@@ -49,6 +49,35 @@ class UniversalProjectHarmonizer:
     }
 
     @classmethod
+    def _is_static_html_only_js(cls, files: dict) -> bool:
+        """
+        Returns True when JS files appear to be plain browser scripts for an HTML page
+        (index.html present, no package.json anywhere, no JSX/TS/Vue/Svelte, and no
+        Node/server code like require/express/http.createServer).
+        """
+        has_html = any(p.lower().endswith(('.html', '.htm')) for p in files)
+        if not has_html:
+            return False
+        if any(p.rsplit('/', 1)[-1].lower() == 'package.json' for p in files):
+            return False
+        if any(p.lower().endswith(('.jsx', '.ts', '.tsx', '.vue', '.svelte', '.mjs', '.cjs')) for p in files):
+            return False
+        server_markers = (
+            r'\brequire\s*\(',
+            r'\bmodule\.exports\b',
+            r'\bexports\.',
+            r'\bexpress\b',
+            r'\bhttp\.createServer\b',
+            r'^\s*import\s+.*\s+from\s+[\'"][^./]',
+        )
+        for p, c in files.items():
+            if p.lower().endswith('.js'):
+                text = c or ''
+                if any(re.search(pat, text, re.MULTILINE) for pat in server_markers):
+                    return False
+        return True
+
+    @classmethod
     def harmonize(cls, files: dict, project_name: str = None) -> dict:
         """
         Runs language-specific harmonization in-place on the files dictionary.
@@ -57,9 +86,9 @@ class UniversalProjectHarmonizer:
         if not files:
             return files
 
-        has_dart = any(p.endswith('.dart') for p in files) or 'pubspec.yaml' in files
-        has_python = any(p.endswith('.py') for p in files) or 'requirements.txt' in files
-        has_node = any(p.endswith(('.js', '.ts', '.jsx', '.tsx')) for p in files) or 'package.json' in files
+        has_dart = any(p.endswith('.dart') for p in files) or any(p == 'pubspec.yaml' or p.endswith('/pubspec.yaml') for p in files)
+        has_python = any(p.endswith('.py') for p in files) or any(p == 'requirements.txt' or p.endswith('/requirements.txt') for p in files)
+        has_node = any(p.endswith(('.js', '.ts', '.jsx', '.tsx')) for p in files) or any(p == 'package.json' or p.endswith('/package.json') for p in files)
 
         if has_dart:
             cls.harmonize_dart(files, project_name)
@@ -83,6 +112,12 @@ class UniversalProjectHarmonizer:
         """
         dart_files = {p: c for p, c in files.items() if p.endswith('.dart')}
         if not dart_files:
+            return
+
+        # If a subfolder already has its own pubspec.yaml (e.g. mobile/pubspec.yaml),
+        # do NOT create a fake root pubspec.yaml.
+        subfolder_pubspecs = [p for p in files if p.endswith('/pubspec.yaml')]
+        if subfolder_pubspecs and 'pubspec.yaml' not in files:
             return
 
         # 1. Detect internal package name from lib/ imports
@@ -834,7 +869,11 @@ class MockClient extends Fake implements http.Client {
             'shutil', 'tempfile', 'copy', 'contextlib', 'threading', 'queue', 'socket'
         }
 
-        reqs_content = files.get('requirements.txt', '')
+        # Never create a fake root requirements.txt when a subfolder already has one
+        subfolder_reqs = [p for p in files if p.endswith('/requirements.txt')]
+        reqs_path = subfolder_reqs[0] if (subfolder_reqs and 'requirements.txt' not in files) else 'requirements.txt'
+
+        reqs_content = files.get(reqs_path, '')
         reqs_lower = reqs_content.lower()
 
         missing_packages = []
@@ -852,32 +891,47 @@ class MockClient extends Fake implements http.Client {
                 reqs_content += '\n'
             for pkg in missing_packages:
                 reqs_content += f"{pkg}\n"
-                logger.info("[PYTHON HARMONIZER] Injected missing dependency '%s' into requirements.txt", pkg)
-            files['requirements.txt'] = reqs_content
+                logger.info("[PYTHON HARMONIZER] Injected missing dependency '%s' into %s", pkg, reqs_path)
+            files[reqs_path] = reqs_content
 
     @classmethod
     def harmonize_node(cls, files: dict, project_name: str = None):
         """
         Harmonizes JavaScript / TypeScript / Node.js projects:
-        1. Ensures package.json exists if node files are present
+        1. Ensures package.json exists if real Node/SPA files are present,
+           but never for static HTML sites or when any subfolder already has package.json.
         """
         js_files = {p: c for p, c in files.items() if p.endswith(('.js', '.ts', '.jsx', '.tsx'))}
         if not js_files:
             return
 
-        if 'package.json' not in files:
-            pname = re.sub(r'[^a-z0-9\-]+', '-', (project_name or 'app').lower()).strip('-')
-            files['package.json'] = (
-                "{\n"
-                f'  "name": "{pname}",\n'
-                '  "version": "1.0.0",\n'
-                '  "private": true,\n'
-                '  "scripts": {\n'
-                '    "start": "node index.js"\n'
-                '  },\n'
-                '  "dependencies": {}\n'
-                "}\n"
-            )
+        # Never add a root package.json if any subfolder already has package.json
+        if any(p == 'package.json' or p.endswith('/package.json') for p in files):
+            return
+
+        # Never add package.json to plain static HTML + browser JS sites
+        if cls._is_static_html_only_js(files):
+            return
+
+        # Never add package.json to non-Node frameworks that merely include asset JS files
+        if any(
+            p.rsplit('/', 1)[-1].lower() in ('composer.json', 'gemfile', 'pom.xml', 'manage.py', 'pubspec.yaml')
+            for p in files
+        ):
+            return
+
+        pname = re.sub(r'[^a-z0-9\-]+', '-', (project_name or 'app').lower()).strip('-')
+        files['package.json'] = (
+            "{\n"
+            f'  "name": "{pname}",\n'
+            '  "version": "1.0.0",\n'
+            '  "private": true,\n'
+            '  "scripts": {\n'
+            '    "start": "node index.js"\n'
+            '  },\n'
+            '  "dependencies": {}\n'
+            "}\n"
+        )
 
     @classmethod
     def harmonize_runners(cls, files: dict, project_name: str = None):

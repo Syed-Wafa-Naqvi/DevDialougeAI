@@ -136,21 +136,26 @@ class RuntimeVerifier:
                 with open(fp, 'w', encoding='utf-8') as f:
                     f.write(c)
 
-            pubspec_content = files.get('pubspec.yaml')
+            pubspec_rel = next(
+                (p for p in files.keys() if p == 'pubspec.yaml' or p.endswith('/pubspec.yaml')),
+                None,
+            )
+            dart_cwd = os.path.join(temp_dir, os.path.dirname(pubspec_rel)) if pubspec_rel else temp_dir
+            pubspec_content = files.get(pubspec_rel) if pubspec_rel else None
             if not pubspec_content:
                 pubspec_content = (
                     "name: temp_verification_project\n"
                     "environment:\n  sdk: '>=3.0.0 <4.0.0'\n"
                     "dependencies:\n  flutter:\n    sdk: flutter\n"
                 )
-                with open(os.path.join(temp_dir, 'pubspec.yaml'), 'w') as pf:
+                with open(os.path.join(dart_cwd, 'pubspec.yaml'), 'w') as pf:
                     pf.write(pubspec_content)
 
             # Pre-flight asset directories from pubspec.yaml
             for line in pubspec_content.splitlines():
                 m = re.match(r'^\s*-\s*(assets/[a-zA-Z0-9_\-\./]+)', line)
                 if m:
-                    clean_dir = os.path.join(temp_dir, m.group(1).rstrip('/'))
+                    clean_dir = os.path.join(dart_cwd, m.group(1).rstrip('/'))
                     os.makedirs(clean_dir, exist_ok=True)
                     gitkeep_path = os.path.join(clean_dir, '.gitkeep')
                     if not os.path.exists(gitkeep_path):
@@ -163,7 +168,7 @@ class RuntimeVerifier:
                 try:
                     subprocess.run(
                         [flutter_bin, 'pub', 'get'],
-                        cwd=temp_dir,
+                        cwd=dart_cwd,
                         capture_output=True,
                         text=True,
                         timeout=25,
@@ -175,7 +180,7 @@ class RuntimeVerifier:
                 try:
                     res = subprocess.run(
                         [flutter_bin, 'analyze', '--no-fatal-infos', '--no-fatal-warnings'],
-                        cwd=temp_dir,
+                        cwd=dart_cwd,
                         capture_output=True,
                         text=True,
                         timeout=30,

@@ -114,10 +114,36 @@ class FilePlanner:
         ],
     }
 
+    _MOBILE_STACKS = {'flutter', 'android_kotlin', 'ios_swiftui'}
+    _FRONTEND_STACKS = {'vue', 'svelte', 'node'}
+
+    @classmethod
+    def _fallback_for_stack(cls, stack_key: str, ts_lower: str) -> list:
+        if stack_key == 'flutter':
+            if "snake" in ts_lower or "game" in ts_lower:
+                return [
+                    "pubspec.yaml",
+                    "lib/main.dart",
+                    "lib/models/point.dart",
+                    "lib/providers/game_provider.dart",
+                    "lib/screens/game_screen.dart",
+                    "test/widget_test.dart",
+                ]
+            return [
+                "pubspec.yaml",
+                "lib/main.dart",
+                "lib/models/task.dart",
+                "lib/screens/home_screen.dart",
+                "lib/widgets/task_tile.dart",
+                "test/widget_test.dart",
+            ]
+        return list(cls.STACK_FALLBACKS.get(stack_key, []))
+
     @classmethod
     def get_module_list(cls, tech_stack: str = "django", provider_name: str = None, session=None, user=None) -> list:
         ts_lower = (tech_stack or "").lower()
-        detected_stack, _ = PlanGenerator.detect_stack_from_text(tech_stack or "")
+        detected_stacks, _ = PlanGenerator.detect_stacks_from_text(tech_stack or "")
+        detected_stack = detected_stacks[0] if detected_stacks else None
 
         # If a full requirements summary was passed, attempt dynamic LLM planning if available
         known_short = {
@@ -128,9 +154,8 @@ class FilePlanner:
         if len(tech_stack or "") > 50 and ts_lower.strip() not in known_short:
             try:
                 from llm_engine.router import LLMRouter
-                stack_hint = ""
-                if detected_stack and detected_stack in PlanGenerator.STACK_RULES:
-                    stack_hint = f"\n\n{PlanGenerator.STACK_RULES[detected_stack]}"
+                stack_hints = [PlanGenerator.STACK_RULES[s] for s in detected_stacks if s in PlanGenerator.STACK_RULES]
+                stack_hint = ("\n\n" + "\n\n".join(stack_hints)) if stack_hints else ""
                 prompt = (
                     "Plan the necessary source code and configuration files for this software project.\n\n"
                     f"PROJECT SPECIFICATION:\n{tech_stack}{stack_hint}\n\n"
@@ -164,7 +189,7 @@ class FilePlanner:
                                 continue
                         # Ensure a non-Django stack did not get a generic Django mock response
                         if len(cleaned) >= 2:
-                            if detected_stack and detected_stack not in ('django', 'fastapi', 'flask', 'python'):
+                            if detected_stacks and not all(s in ('django', 'fastapi', 'flask', 'python') for s in detected_stacks):
                                 if all(p.endswith('.py') or p == 'templates/index.html' for p in cleaned):
                                     cleaned = []
                             if len(cleaned) >= 2:
@@ -172,28 +197,30 @@ class FilePlanner:
             except Exception:
                 pass
 
-        # Contextual stack-aware fallbacks
-        if detected_stack == 'flutter':
-            if "snake" in ts_lower or "game" in ts_lower:
-                return [
-                    "pubspec.yaml",
-                    "lib/main.dart",
-                    "lib/models/point.dart",
-                    "lib/providers/game_provider.dart",
-                    "lib/screens/game_screen.dart",
-                    "test/widget_test.dart",
-                ]
-            return [
-                "pubspec.yaml",
-                "lib/main.dart",
-                "lib/models/task.dart",
-                "lib/screens/home_screen.dart",
-                "lib/widgets/task_tile.dart",
-                "test/widget_test.dart",
-            ]
+        # Multi-part project fallback: place each part in its own folder (mobile/, frontend/, backend/)
+        if len(detected_stacks) > 1:
+            combined = []
+            used_dirs = set()
+            for s in detected_stacks:
+                if s in cls._MOBILE_STACKS:
+                    folder = 'mobile'
+                elif s in cls._FRONTEND_STACKS:
+                    folder = 'frontend'
+                else:
+                    folder = 'backend'
+                if folder in used_dirs:
+                    folder = s
+                used_dirs.add(folder)
+                for rel_file in cls._fallback_for_stack(s, ts_lower):
+                    combined.append(f"{folder}/{rel_file}")
+            if combined:
+                return combined
 
-        if detected_stack in cls.STACK_FALLBACKS:
-            return list(cls.STACK_FALLBACKS[detected_stack])
+        # Single-stack contextual fallbacks
+        if detected_stack:
+            fb = cls._fallback_for_stack(detected_stack, ts_lower)
+            if fb:
+                return fb
 
         # C/C++ or static HTML checks
         if re.search(r'\b(c\+\+|cpp|cmake)\b', ts_lower):

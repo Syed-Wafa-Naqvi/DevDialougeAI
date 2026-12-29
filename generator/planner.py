@@ -227,28 +227,9 @@ class PlanGenerator:
     )
 
     @classmethod
-    def detect_stack_from_text(cls, text: str) -> tuple:
-        """
-        Detects the target stack from an SRS summary or tech stack description.
-        Returns (stack_key, defaulted_mobile_to_flutter: bool).
-
-        Precedence:
-        1. Strip explicitly negated technologies (e.g. 'not Flutter', 'without Django').
-        2. Named backend/web frameworks (Spring Boot, Laravel, Django, FastAPI, Flask,
-           Rails, ASP.NET Core, React Native, Flutter, Vue, Svelte) win over platform mentions.
-        3. Explicit native mobile technologies (Kotlin/Jetpack Compose/'native Android',
-           Swift/SwiftUI/Xcode/'native iOS').
-        4. Named programming languages (PHP, Rust, Go in programming context, Node/JS/TS,
-           Java, Ruby, plain Python).
-        5. Mobile platform requests with no named technology (mobile app, Android app,
-           iOS/iPhone app, or Android+iOS together) -> default to Flutter with assumption flag.
-        """
+    def _strip_negated_techs(cls, text: str) -> str:
         raw = (text or "").strip().lower()
-        if not raw:
-            return None, False
-
-        # Remove explicitly negated tech mentions such as "not Flutter" or "avoid Django"
-        t = re.sub(
+        return re.sub(
             r'\b(?:not|no|without|instead\s+of|avoid|don\'?t\s+use|do\s+not\s+use)\s+'
             r'(?:using\s+)?(?:flutter|dart|django|flask|fastapi|rails|ruby\s+on\s+rails|laravel|'
             r'react\s+native|react|vue\.?js|vue|svelte|kotlin|swiftui|swift|java|spring\s*boot|'
@@ -257,38 +238,86 @@ class PlanGenerator:
             raw,
         )
 
-        # 1. Explicit backend & web frameworks (checked BEFORE generic mobile platform words)
-        if re.search(r'\b(spring\s*boot|springboot|spring\s+framework)\b', t):
-            return 'spring_boot', False
+    @classmethod
+    def _matches_go(cls, t: str) -> bool:
+        return bool(
+            re.match(r'^\s*go\s*$', t)
+            or re.search(r'\bgolang\b|\bgo\s+language\b', t)
+            or re.search(r'\b(?:written\s+in|built\s+(?:in|with)|using|in)\s+go\b', t)
+            or re.search(
+                r'\bgo\s+(?:rest\s+api|api|backend|server|service|microservice|cli|web\s+app|project|framework|gin|fiber|echo)\b',
+                t,
+            )
+            or re.search(
+                r'\b(?:tech\s+stack|stack|language|backend|technologies)\s*:\s*(?:[^.\n]*?,\s*)?go(?:\b(?=\s*[,+/&|;.\n]|$))',
+                t,
+            )
+            or re.search(
+                r'\bgo\s*[,+/&]\s*(?:postgres|postgresql|mysql|sqlite|mongodb|redis|react|vue|svelte|flutter|docker|grpc|graphql|gin|fiber|echo)\b',
+                t,
+            )
+            or re.search(r'(?:^|[\s\'"`(])[\w./-]+\.go\b', t)
+        )
+
+    @classmethod
+    def _matches_node(cls, t: str) -> bool:
+        return bool(
+            re.search(r'\b(node\.?js|nodejs|next\.?js|nextjs|express\.?js|react\s+native|react|typescript|javascript|vite)\b', t)
+            or re.match(r'^\s*(?:node|express)\s*$', t)
+            or re.search(r'\b(?:in|using|with|built\s+with|written\s+in)\s+(?:node|express)\b', t)
+            or re.search(r'\b(?:node|express)\s+(?:app|application|api|backend|server|router|middleware|framework|project|service)\b', t)
+            or re.search(
+                r'\bexpress\s*[+,/&]\s*(?:mongo|mongodb|postgres|postgresql|mysql|sqlite|react|vue|svelte|node|typescript|javascript|redis)\b',
+                t,
+            )
+        )
+
+    @classmethod
+    def detect_stacks_from_text(cls, text: str) -> tuple:
+        """
+        Detects ALL named technologies in an SRS summary or tech stack description.
+        Returns (stacks: list[str], defaulted_mobile_to_flutter: bool).
+        """
+        t = cls._strip_negated_techs(text)
+        if not t.strip():
+            return [], False
+
+        stacks = []
+
+        def _add(key: str):
+            if key not in stacks:
+                stacks.append(key)
+
+        has_spring = bool(re.search(r'\b(spring\s*boot|springboot|spring\s+framework)\b', t))
+        if has_spring:
+            _add('spring_boot')
         if re.search(r'\blaravel\b', t):
-            return 'laravel', False
+            _add('laravel')
         if re.search(r'\bdjango\b', t):
-            return 'django', False
+            _add('django')
         if re.search(r'\bfastapi\b', t):
-            return 'fastapi', False
+            _add('fastapi')
         if re.search(r'\bflask\b', t):
-            return 'flask', False
+            _add('flask')
         if (
             re.search(r'\bruby\s+on\s+rails\b', t)
             or re.match(r'^\s*rails\s*$', t)
             or re.search(r'\b(?:in|using|with|built\s+with|written\s+in)\s+rails\b', t)
             or re.search(r'\brails\s+(?:app|application|api|backend|server|project|framework|website|web|mvc|blog|site)\b', t)
         ):
-            return 'rails', False
+            _add('rails')
         if re.search(r'\b(asp\.?\s*net|dotnet|blazor)\b', t) or re.search(r'(?:^|[\s(/,;])(?:\.net|c#|csharp)(?:$|[\s)/,;])', t):
-            return 'aspnet_core', False
-        if re.search(r'\breact\s+native\b', t):
-            return 'node', False
+            _add('aspnet_core')
         if re.search(r'\b(flutter|dart)\b', t):
-            return 'flutter', False
+            _add('flutter')
         if re.search(r'\b(vue\.?js|vuejs|vue|nuxt)\b', t):
-            return 'vue', False
+            _add('vue')
         if re.search(r'\b(sveltekit|svelte)\b', t):
-            return 'svelte', False
+            _add('svelte')
 
-        # 2. Explicit native mobile technologies
-        if re.search(r'\b(jetpack\s+compose|kotlin|native\s+android)\b', t):
-            return 'android_kotlin', False
+        # Native mobile (skip android_kotlin if Kotlin was paired with Spring Boot)
+        if re.search(r'\b(jetpack\s+compose|native\s+android)\b', t) or (re.search(r'\bkotlin\b', t) and not has_spring):
+            _add('android_kotlin')
         if (
             re.search(r'\b(swiftui|xcodegen|xcode|native\s+ios)\b', t)
             or re.match(r'^\s*swift\s*$', t)
@@ -296,52 +325,64 @@ class PlanGenerator:
             or re.search(r'\bswift\s+(?:app|application|ios|mac|macos|package|project|code|language|server|vapor|backend|api)\b', t)
             or (re.search(r'\bswift\b', t) and re.search(r'\b(ios|iphone|ipad|macos)\b', t))
         ):
-            return 'ios_swiftui', False
+            _add('ios_swiftui')
 
-        # 3. Explicit programming languages
-        if re.search(r'\bphp\b', t):
-            return 'php', False
+        # Languages (only add generic language if its specific framework was not already added)
+        if re.search(r'\bphp\b', t) and 'laravel' not in stacks:
+            _add('php')
         if re.search(r'\b(rust|cargo)\b', t):
-            return 'rust', False
-        if (
-            re.match(r'^\s*go\s*$', t)
-            or re.search(r'\bgolang\b|\bgo\s+language\b', t)
-            or re.search(r'\b(?:written\s+in|built\s+(?:in|with)|using|in)\s+go\b', t)
-            or re.search(r'\bgo\s+(?:rest\s+api|api|backend|server|service|microservice|cli|app|application|web|project|framework|gin|fiber|echo)\b', t)
-            or re.search(r'(?:^|[\s\'"`(])[\w./-]+\.go\b', t)
-        ):
-            return 'go', False
-        if (
-            re.search(r'\b(node\.?js|nodejs|next\.?js|nextjs|express\.?js|react|typescript|javascript|vite)\b', t)
-            or re.match(r'^\s*(?:node|express)\s*$', t)
-            or re.search(r'\b(?:in|using|with|built\s+with|written\s+in)\s+(?:node|express)\b', t)
-            or re.search(r'\b(?:node|express)\s+(?:app|application|api|backend|server|router|middleware|framework|project|service)\b', t)
-        ):
-            return 'node', False
-        if re.search(r'\bjava\b', t):
-            return 'spring_boot', False
-        if re.search(r'\bruby\b', t):
-            return 'ruby', False
-        if re.search(r'\bpython\b', t):
-            return 'python', False
+            _add('rust')
+        if cls._matches_go(t):
+            _add('go')
+        if cls._matches_node(t):
+            # Avoid adding redundant 'node' when Vue or Svelte is the only JS mention (e.g. 'Vue.js')
+            if not (('vue' in stacks or 'svelte' in stacks) and not re.search(r'\b(react|express|node\.?js|nodejs|next\.?js|nextjs)\b', t)):
+                _add('node')
+        if re.search(r'\bjava\b', t) and 'spring_boot' not in stacks:
+            _add('spring_boot')
+        if re.search(r'\bruby\b', t) and 'rails' not in stacks:
+            _add('ruby')
+        if re.search(r'\bpython\b', t) and not any(k in stacks for k in ('django', 'fastapi', 'flask')):
+            _add('python')
 
-        # 4. Mobile app or mobile platform(s) requested with NO named technology -> default to Flutter
+        if stacks:
+            return stacks, False
+
+        # Mobile app or mobile platform(s) requested with NO named technology -> default to Flutter
         if re.search(
             r'\b(mobile\s+app|mobile\s+application|smartphone\s+app|phone\s+app|cross[- ]platform\s+app|'
             r'android\s+app|android\s+application|ios\s+app|iphone\s+app|ipad\s+app)\b',
             t,
         ) or (re.search(r'\bandroid\b', t) and re.search(r'\b(ios|iphone|ipad)\b', t)):
-            return 'flutter', True
+            return ['flutter'], True
 
-        return None, False
+        return [], False
+
+    @classmethod
+    def detect_stack_from_text(cls, text: str) -> tuple:
+        """
+        Detects the primary target stack from an SRS summary or tech stack description.
+        Returns (stack_key, defaulted_mobile_to_flutter: bool).
+        """
+        stacks, defaulted = cls.detect_stacks_from_text(text)
+        return (stacks[0] if stacks else None), defaulted
 
     @classmethod
     def build_system_prompt(cls, srs_summary: str) -> str:
-        stack_key, defaulted_mobile = cls.detect_stack_from_text(srs_summary)
+        stacks, defaulted_mobile = cls.detect_stacks_from_text(srs_summary)
         parts = [cls.SYSTEM_PROMPT]
 
-        if stack_key and stack_key in cls.STACK_RULES:
-            parts.append(cls.STACK_RULES[stack_key])
+        for stack_key in stacks:
+            if stack_key in cls.STACK_RULES:
+                parts.append(cls.STACK_RULES[stack_key])
+
+        if len(stacks) > 1:
+            parts.append(
+                "MULTI-PART PROJECT STRUCTURE (MANDATORY):\n"
+                "This project combines multiple technologies. Place each part in its own dedicated subfolder "
+                "with its own dependency manifest and entry point (for example: `mobile/` for Flutter/Android/iOS, "
+                "`frontend/` for React/Vue/Svelte, and `backend/` for Django/Flask/FastAPI/Laravel/Rails/Spring/Go/.NET)."
+            )
 
         if defaulted_mobile:
             parts.append(

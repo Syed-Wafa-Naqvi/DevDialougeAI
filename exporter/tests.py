@@ -396,7 +396,8 @@ class Fix32RunScriptsAndResultMessagesTests(TestCase):
         }
         out = self._build_fallback(files)
         bat = out["run.bat"]
-        self.assertIn("dir /s /b *.java > sources.txt", bat)
+        self.assertIn('set "fpath=!fpath:\\=/!"', bat)
+        self.assertIn('echo "!fpath!">> sources.txt', bat)
         self.assertIn("javac -d out @sources.txt", bat)
         self.assertNotIn("for /r %%f in (*.java) do javac", bat)
 
@@ -559,5 +560,197 @@ class Fix32RunScriptsAndResultMessagesTests(TestCase):
         readme_pf = ProjectFile.objects.get(session=session, path='README.md')
         self.assertIn("1 verification issue(s) remain", readme_pf.content)
         self.assertNotIn("ready to run", readme_pf.content.lower())
+
+
+class Fix33MultiPartAndStaticHtmlTests(TestCase):
+    def _run_full_job_and_open_zip(self, project_name: str, files_map: dict):
+        """
+        Runs the FULL JobExecutionEngine.run_job (codegen -> harness -> harmonizer ->
+        static & runtime verification -> final README rewrite) and ZipArchiver.create_project_zip,
+        returning (job, session, zip_files_dict).
+        """
+        import io
+        import zipfile
+        from unittest.mock import patch
+        from chat.models import ProjectPlan
+        from generator.jobs import JobExecutionEngine
+
+        user, _ = User.objects.get_or_create(
+            username='fix33user',
+            defaults={'email': 'fix33@example.com'},
+        )
+        session = Session.objects.create(user=user, title=project_name)
+        file_order = list(files_map.keys())
+        ProjectPlan.objects.create(
+            session=session,
+            plan_data={
+                "project_name": project_name,
+                "files": [{"path": p, "purpose": p, "depends_on": [], "exports": []} for p in file_order],
+            },
+            generation_order=file_order,
+            version=1,
+            status="approved",
+        )
+        job = JobExecutionEngine.create_job(session=session, user=user, job_type='generate')
+
+        def _fake_codegen(module_name, *args, **kwargs):
+            return files_map[module_name]
+
+        with patch('generator.code_builder.CodeBuilder.generate_code_for_module', side_effect=_fake_codegen), \
+             patch('generator.runtime_verifier.RuntimeVerifier.run_dart_verification', return_value={'executed': False, 'passed': True, 'reason': 'skipped in test', 'issues': []}):
+            JobExecutionEngine.run_job(job.id)
+
+        job.refresh_from_db()
+        session.refresh_from_db()
+        zip_bytes = ZipArchiver.create_project_zip(session)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), 'r') as zf:
+            zip_files = {name: zf.read(name).decode('utf-8', errors='replace') for name in zf.namelist()}
+        return job, session, zip_files
+
+    def _assert_valid_bash(self, script_text: str, label: str):
+        res = subprocess.run(["bash", "-n"], input=script_text, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 0, f"bash -n failed for {label}: {res.stderr}\n{script_text}")
+
+    def test_full_job_plain_html_and_browser_js(self):
+        files = {
+            "index.html": "<!doctype html><html><body><script src=\"js/app.js\"></script></body></html>",
+            "js/app.js": "document.addEventListener('DOMContentLoaded', () => { console.log('ready'); });\n",
+            "style.css": "body { margin: 0; }\n",
+        }
+        job, session, zf = self._run_full_job_and_open_zip("PortfolioSite", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self.assertNotIn("package.json", zf)
+        self.assertNotIn("requirements.txt", zf)
+        self._assert_valid_bash(zf["run.sh"], "plain-html-js")
+        self.assertIn("http.server", zf["run.sh"])
+        self.assertNotIn("npm install", zf["run.sh"])
+        self.assertIn("http.server", zf["README.md"])
+
+    def test_full_job_flutter_and_django(self):
+        files = {
+            "mobile/pubspec.yaml": "name: demo_mobile\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\ndependencies:\n  flutter:\n    sdk: flutter\n",
+            "mobile/lib/main.dart": "void main() {}\n",
+            "backend/manage.py": "import os\nimport sys\ndef main():\n    pass\n",
+            "backend/requirements.txt": "django>=5.0\n",
+        }
+        job, session, zf = self._run_full_job_and_open_zip("FlutterDjangoApp", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        # No fake root manifests
+        self.assertNotIn("pubspec.yaml", zf)
+        self.assertNotIn("requirements.txt", zf)
+        self.assertNotIn("package.json", zf)
+        self._assert_valid_bash(zf["run.sh"], "flutter-django")
+        # Backend starts first in background, mobile starts last in foreground
+        self.assertIn('cd "backend"', zf["run.sh"])
+        self.assertIn('cd "mobile"', zf["run.sh"])
+        self.assertLess(zf["run.sh"].index('cd "backend"'), zf["run.sh"].index('cd "mobile"'))
+        self.assertIn("trap cleanup EXIT INT TERM", zf["run.sh"])
+        self.assertIn("cd backend", zf["README.md"])
+        self.assertIn("cd mobile", zf["README.md"])
+
+    def test_full_job_django_and_react(self):
+        files = {
+            "backend/manage.py": "import os\ndef main():\n    pass\n",
+            "backend/requirements.txt": "django>=5.0\n",
+            "frontend/package.json": json.dumps({"name": "web", "scripts": {"dev": "vite"}, "dependencies": {"react": "^18.0.0"}}),
+            "frontend/src/App.jsx": "export default function App() { return <div>Hello</div>; }\n",
+        }
+        job, session, zf = self._run_full_job_and_open_zip("DjangoReactApp", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self.assertNotIn("package.json", zf)
+        self.assertNotIn("requirements.txt", zf)
+        self._assert_valid_bash(zf["run.sh"], "django-react")
+        self.assertLess(zf["run.sh"].index('cd "backend"'), zf["run.sh"].index('cd "frontend"'))
+        self.assertIn("manage.py runserver", zf["run.sh"])
+        self.assertIn("npm run dev", zf["run.sh"])
+        self.assertIn("cd backend", zf["README.md"])
+        self.assertIn("cd frontend && npm install && npm run dev", zf["README.md"])
+
+    def test_full_job_flask_root_and_react_subfolder(self):
+        files = {
+            "app.py": "from flask import Flask\napp = Flask(__name__)\nif __name__ == '__main__':\n    app.run()\n",
+            "requirements.txt": "flask>=3.0\n",
+            "frontend/package.json": json.dumps({"name": "web", "scripts": {"dev": "vite"}, "dependencies": {"react": "^18.0.0"}}),
+            "frontend/src/App.jsx": "export default function App() { return <h1>Hi</h1>; }\n",
+        }
+        job, session, zf = self._run_full_job_and_open_zip("FlaskReactApp", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self.assertNotIn("package.json", zf)
+        self._assert_valid_bash(zf["run.sh"], "flask-root-react")
+        # Root Flask backend starts first in background, frontend/ React starts last
+        self.assertIn("python app.py", zf["run.sh"])
+        self.assertIn('cd "frontend"', zf["run.sh"])
+        self.assertLess(zf["run.sh"].index("python app.py"), zf["run.sh"].index('cd "frontend"'))
+        self.assertIn("python app.py", zf["README.md"])
+        self.assertIn("cd frontend && npm install && npm run dev", zf["README.md"])
+
+    def test_full_job_laravel_and_vue(self):
+        files = {
+            "backend/composer.json": json.dumps({"require": {"laravel/framework": "^11.0"}}),
+            "backend/routes/web.php": "<?php\n$routes = ['/'];\n",
+            "frontend/package.json": json.dumps({"name": "vue-ui", "scripts": {"dev": "vite"}, "dependencies": {"vue": "^3.4.0"}}),
+            "frontend/src/App.vue": "<template><div>Hi</div></template>\n<script setup>\nconst msg = 'hi';\n</script>\n",
+        }
+        job, session, zf = self._run_full_job_and_open_zip("LaravelVueApp", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self.assertNotIn("package.json", zf)
+        self.assertNotIn("requirements.txt", zf)
+        self._assert_valid_bash(zf["run.sh"], "laravel-vue")
+        self.assertIn("php artisan serve", zf["run.sh"])
+        self.assertIn('cd "frontend"', zf["run.sh"])
+        self.assertLess(zf["run.sh"].index('cd "backend"'), zf["run.sh"].index('cd "frontend"'))
+        self.assertIn("php artisan serve", zf["README.md"])
+        self.assertIn("cd frontend && npm install && npm run dev", zf["README.md"])
+
+    def test_full_job_spring_and_react(self):
+        files = {
+            "backend/pom.xml": "<project><dependencies><dependency>spring-boot-starter-web</dependency></dependencies></project>",
+            "backend/src/main/java/com/demo/App.java": (
+                "package com.demo;\n"
+                "import org.springframework.boot.SpringApplication;\n"
+                "public class App { public static void main(String[] args) { SpringApplication.run(App.class, args); } }\n"
+            ),
+            "frontend/package.json": json.dumps({"name": "react-ui", "scripts": {"dev": "vite"}, "dependencies": {"react": "^18.0.0"}}),
+            "frontend/src/App.jsx": "export default function App() { return <main>App</main>; }\n",
+        }
+        job, session, zf = self._run_full_job_and_open_zip("SpringReactApp", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+        self.assertNotIn("package.json", zf)
+        self.assertNotIn("requirements.txt", zf)
+        self._assert_valid_bash(zf["run.sh"], "spring-react")
+        self.assertIn("mvn spring-boot:run", zf["run.sh"])
+        self.assertIn('cd "frontend"', zf["run.sh"])
+        self.assertLess(zf["run.sh"].index('cd "backend"'), zf["run.sh"].index('cd "frontend"'))
+        self.assertIn("mvn spring-boot:run", zf["README.md"])
+        self.assertIn("cd frontend && npm install && npm run dev", zf["README.md"])
+
+    def test_planner_multi_stack_and_go_express_edge_cases(self):
+        from generator.planner import PlanGenerator
+        from generator.file_planner import FilePlanner
+
+        stacks, defaulted = PlanGenerator.detect_stacks_from_text("Flutter mobile app with Django backend")
+        self.assertEqual(set(stacks), {"flutter", "django"})
+        self.assertFalse(defaulted)
+        sys_prompt = PlanGenerator.build_system_prompt("Flutter mobile app with Django backend")
+        self.assertIn("Flutter", sys_prompt)
+        self.assertIn("Django", sys_prompt)
+        self.assertIn("MULTI-PART PROJECT STRUCTURE", sys_prompt)
+
+        mods = FilePlanner.get_module_list("Flutter mobile app with Django backend")
+        self.assertTrue(any(m.startswith("mobile/") for m in mods))
+        self.assertTrue(any(m.startswith("backend/") for m in mods))
+
+        # Go in lists & Express + MongoDB
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Tech stack: Go, PostgreSQL"), ("go", False))
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Language: Go"), ("go", False))
+        self.assertEqual(PlanGenerator.detect_stack_from_text("go app by app walkthrough"), (None, False))
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Express + MongoDB REST API"), ("node", False))
+
 
 
