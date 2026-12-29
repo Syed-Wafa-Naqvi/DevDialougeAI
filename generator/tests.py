@@ -2227,6 +2227,124 @@ class Fix30CompilersAndHonestReportingTests(TestCase):
         self.assertIn("Checked with a compiler/analyzer", msg_err)
 
 
+class Fix31StackDetectionAndRulesTests(TestCase):
+    def test_js_ts_files_get_js_rules_and_never_java_rules(self):
+        from llm_engine.prompt_templates import PromptTemplates
+
+        for filename in ("src/index.js", "src/App.jsx", "src/api.ts", "src/Button.tsx"):
+            prompt = PromptTemplates.get_code_generation_prompt("Build a web app", filename)
+            self.assertIn("CRITICAL JAVASCRIPT / TYPESCRIPT RULES", prompt, f"Missing JS rules for {filename}")
+            self.assertNotIn("CRITICAL JAVA / SPRING BOOT RULES", prompt, f"Java rules leaked into {filename}")
+
+            # Even if a caller passes tech_stack='Java / Spring Boot', file extension takes precedence
+            prompt_mixed = PromptTemplates.get_code_generation_prompt(
+                "Spring Boot with React frontend", filename, tech_stack="Java / Spring Boot"
+            )
+            self.assertIn("CRITICAL JAVASCRIPT / TYPESCRIPT RULES", prompt_mixed)
+            self.assertNotIn("CRITICAL JAVA / SPRING BOOT RULES", prompt_mixed)
+
+        # Unknown extension falls back to tech_stack with whole-word matching
+        docker_js = PromptTemplates.get_code_generation_prompt(
+            "Web app", "Dockerfile", tech_stack="JavaScript / TypeScript"
+        )
+        self.assertIn("CRITICAL JAVASCRIPT / TYPESCRIPT RULES", docker_js)
+        self.assertNotIn("CRITICAL JAVA / SPRING BOOT RULES", docker_js)
+
+        docker_java = PromptTemplates.get_code_generation_prompt(
+            "Web app", "Dockerfile", tech_stack="Java / Spring Boot"
+        )
+        self.assertIn("CRITICAL JAVA / SPRING BOOT RULES", docker_java)
+
+    def test_mobile_platform_defaults_and_native_overrides(self):
+        # Android + iOS / iPhone together with no named tech -> Flutter + assumption
+        for srs in (
+            "Build an app for Android and iOS",
+            "Build an app for Android and iPhone",
+            "Build an Android app for tracking expenses",
+            "Build an iOS app for notes",
+        ):
+            stack, defaulted = PlanGenerator.detect_stack_from_text(srs)
+            self.assertEqual(stack, "flutter", f"Expected flutter for: {srs}")
+            self.assertTrue(defaulted, f"Expected defaulted=True for: {srs}")
+            sys_prompt = PlanGenerator.build_system_prompt(srs)
+            self.assertIn("assumptions", sys_prompt)
+            self.assertIn("Flutter", sys_prompt)
+
+        # Explicit native technologies
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Build a native Android app"), ("android_kotlin", False))
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Android app with Jetpack Compose"), ("android_kotlin", False))
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Android app in Kotlin"), ("android_kotlin", False))
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Build a native iOS app"), ("ios_swiftui", False))
+        self.assertEqual(PlanGenerator.detect_stack_from_text("iOS app with SwiftUI"), ("ios_swiftui", False))
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Build an Xcode project"), ("ios_swiftui", False))
+
+    def test_named_backend_wins_and_special_combinations(self):
+        self.assertEqual(
+            PlanGenerator.detect_stack_from_text("Flask REST API used by an Android app"),
+            ("flask", False),
+        )
+        self.assertEqual(
+            PlanGenerator.detect_stack_from_text("Django website, later an iOS app"),
+            ("django", False),
+        )
+        self.assertEqual(
+            PlanGenerator.detect_stack_from_text("Kotlin Spring Boot microservice"),
+            ("spring_boot", False),
+        )
+        self.assertEqual(
+            PlanGenerator.detect_stack_from_text("Mobile app, not Flutter, use React Native"),
+            ("node", False),
+        )
+
+    def test_go_detection_and_english_word_false_positives(self):
+        # Go as a language
+        for srs in ("Go REST API", "Go backend", "Service written in Go", "Go"):
+            self.assertEqual(PlanGenerator.detect_stack_from_text(srs), ("go", False), f"Failed for: {srs}")
+
+        # Normal English words must NOT trigger stacks
+        for srs in (
+            "E-commerce site where users can go to the cart",
+            "Simulation where trains run on rails",
+            "Portal where users can express interest in courses",
+            "A swift delivery tracking service",
+            "A graph node editor for diagrams",
+        ):
+            stack, defaulted = PlanGenerator.detect_stack_from_text(srs)
+            self.assertIsNone(stack, f"False positive stack {stack!r} for: {srs}")
+            self.assertFalse(defaulted)
+
+    def test_plain_python_does_not_become_django_and_file_planner_matches(self):
+        from generator.file_planner import FilePlanner
+
+        self.assertEqual(
+            PlanGenerator.detect_stack_from_text("A plain Python script to clean CSV files"),
+            ("python", False),
+        )
+
+        # FilePlanner must agree with PlanGenerator
+        py_files = FilePlanner.get_module_list("A plain Python script to clean CSV files")
+        self.assertIn("main.py", py_files)
+        self.assertNotIn("views.py", py_files)
+
+        flask_files = FilePlanner.get_module_list("Flask REST API used by an Android app")
+        self.assertIn("app.py", flask_files)
+        self.assertNotIn("pubspec.yaml", flask_files)
+
+        flutter_files = FilePlanner.get_module_list("App for Android and iPhone")
+        self.assertIn("pubspec.yaml", flutter_files)
+
+        spring_files = FilePlanner.get_module_list("Kotlin Spring Boot")
+        self.assertIn("pom.xml", spring_files)
+
+        rn_files = FilePlanner.get_module_list("Mobile app, not Flutter, use React Native")
+        self.assertIn("package.json", rn_files)
+        self.assertNotIn("pubspec.yaml", rn_files)
+
+        go_files = FilePlanner.get_module_list("Go REST API")
+        self.assertIn("go.mod", go_files)
+
+
+
 
 
 

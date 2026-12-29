@@ -67,9 +67,133 @@ class PromptTemplates:
             + PROMPT_INJECTION_DISCLAIMER
         )
 
+    _CODEGEN_RULES = {
+        'dart': (
+            "CRITICAL FLUTTER / DART ENGINEERING RULES (MANDATORY):\n"
+            "1. NO CROSS-FILE PRIVATE ACCESS: In Dart, leading underscore '_' makes members library-private. "
+            "NEVER call or access '_privateMember' on an instance from another file (e.g. no _board._initializeBoard(), "
+            "no _chessEngine._isInCheck()). Any method, getter, or field intended to be called across files MUST be public (NO leading underscore).\n"
+            "2. CONSTRUCTOR COMPATIBILITY & DEFAULTS: Every class, service, and screen constructor MUST provide sensible default values "
+            "or optional parameters (e.g. `OnlineGameService({this.backendUrl = 'http://localhost:8000', this.websocketUrl = 'ws://localhost:8000/ws'})`). "
+            "Never leave a required parameter that callers might instantiate without.\n"
+            "3. SINGLE SOURCE FOR ENUMS: Define shared enums (e.g. `PlayerColor`, `GameMode`) in ONE dedicated file (e.g. `lib/models/enums.dart`). "
+            "Never duplicate enum declarations in multiple files, preventing colliding import errors.\n"
+            "4. RETURN TYPES IN LOGIC: Methods like `makeMove()` that are evaluated in conditions (`if (makeMove(...))`) MUST return `bool`, never `void`.\n"
+            "5. NULL-SAFETY ON MAPS/RECORDS: Map lookups return nullable `T?`. Always use null-coalescing `??` or null check (e.g. `_hasMoved[player]?.kingSide ?? false`).\n"
+            "6. ASSET SAFETY: Use Flutter built-in Material/Cupertino Icons (e.g. `Icons.sports_esports`, `Icons.casino`) or custom painter shapes rather than assuming non-existent PNG asset files."
+        ),
+        'java': (
+            "CRITICAL JAVA / SPRING BOOT RULES (MANDATORY):\n"
+            "1. PACKAGE & CLASS MATCH: The public class name must match the filename and declare the exact package matching its directory path.\n"
+            "2. JAKARTA IMPORTS: Use `jakarta.*` (not legacy `javax.*`) for Spring Boot 3.x annotations and persistence.\n"
+            "3. CONSISTENT SIGNATURES: Public method signatures, DTOs, and repository interfaces must align with sibling files."
+        ),
+        'kotlin': (
+            "CRITICAL KOTLIN / ANDROID RULES (MANDATORY):\n"
+            "1. PACKAGE & IMPORTS: Match package declarations to directory structure and import Compose/Material3 symbols cleanly.\n"
+            "2. NULL SAFETY & COMPOSABLES: Handle nullable types safely with `?.`/`?:` and keep `@Composable` functions stateless where possible."
+        ),
+        'swift': (
+            "CRITICAL SWIFT / SWIFTUI RULES (MANDATORY):\n"
+            "1. ACCESS CONTROL: Mark shared types and initializers `public` or `internal` consistently across files.\n"
+            "2. SWIFTUI STATE: Use `@State`, `@StateObject`, `@ObservedObject`, or `@Observable` properly and avoid force-unwrapping optionals (`!`)."
+        ),
+        'php': (
+            "CRITICAL PHP / LARAVEL RULES (MANDATORY):\n"
+            "1. PHP TAG & PSR-4: Start every PHP file with `<?php`, match PSR-4 namespace and class name to the file path.\n"
+            "2. SECURITY: Use parameterized queries (PDO prepared statements or Eloquent) and escape HTML output."
+        ),
+        'csharp': (
+            "CRITICAL C# / ASP.NET CORE RULES (MANDATORY):\n"
+            "1. NAMESPACES & USINGS: Declare consistent namespaces and include all required `using` directives.\n"
+            "2. ASYNC & DI: Use `async`/`await` for I/O and inject services via constructors registered in `Program.cs`."
+        ),
+        'ruby': (
+            "CRITICAL RUBY / RAILS RULES (MANDATORY):\n"
+            "1. CONVENTIONS: Match class/module names to snake_case filenames (e.g. `HomeController` in `home_controller.rb`).\n"
+            "2. STRONG PARAMS: Use `params.require(...).permit(...)` in Rails controllers and keep public/private method visibility clear."
+        ),
+        'vue': (
+            "CRITICAL VUE.JS RULES (MANDATORY):\n"
+            "1. SFC STRUCTURE: Use valid `<template>`, `<script setup>`, and optional `<style scoped>` blocks.\n"
+            "2. PROPS & EMITS: Declare `defineProps` and `defineEmits` matching parent component bindings."
+        ),
+        'svelte': (
+            "CRITICAL SVELTE RULES (MANDATORY):\n"
+            "1. COMPONENT SYNTAX: Keep `<script>` at the top, export props with `export let`, and ensure relative imports match existing files."
+        ),
+        'python': (
+            "CRITICAL PYTHON / DJANGO PERFORMANCE & N+1 QUERY RULES (MANDATORY):\n"
+            "1. ZERO N+1 QUERIES: When querying models that have ForeignKey or OneToOne relationships, ALWAYS chain `.select_related('<foreign_key>')`.\n"
+            "2. PREFETCH FOR MANYTOMANY & REVERSE RELATIONS: Always chain `.prefetch_related('<relation>')` when accessing reverse relations or ManyToMany.\n"
+            "3. NO QUERIES IN LOOPS: NEVER execute Model.objects.get() or Model.objects.filter() inside a for loop. Use batch queries with `id__in=...` or pre-construct lookup dictionaries.\n"
+            "4. DATABASE AGGREGATION: Use `.annotate(count=Count('<related>'))` instead of iterating and calling `.count()` or `len()`.\n"
+            "5. INDEXING: Add `db_index=True` on fields frequently used in `.filter()` or `order_by`."
+        ),
+        'js': (
+            "CRITICAL JAVASCRIPT / TYPESCRIPT RULES (MANDATORY):\n"
+            "1. EXPORTS & IMPORTS: Export every component, interface, and utility referenced across files. Ensure imported relative paths match existing files.\n"
+            "2. PROPS INTEGRITY: Component props must match invocations. Provide default values for optional props."
+        ),
+    }
+
+    @classmethod
+    def _select_rule_key(cls, mod_lower: str, tech_stack: str) -> str:
+        import re
+        # 1. File extension ALWAYS takes precedence
+        if mod_lower.endswith('.dart') or mod_lower == 'pubspec.yaml':
+            return 'dart'
+        if mod_lower.endswith(('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs')):
+            return 'js'
+        if mod_lower.endswith('.java'):
+            return 'java'
+        if mod_lower.endswith(('.kt', '.kts')):
+            return 'kotlin'
+        if mod_lower.endswith('.swift'):
+            return 'swift'
+        if mod_lower.endswith('.php'):
+            return 'php'
+        if mod_lower.endswith(('.cs', '.csproj', '.cshtml', '.razor')):
+            return 'csharp'
+        if mod_lower.endswith(('.rb', '.erb', '.rake', '.ru')) or mod_lower == 'gemfile':
+            return 'ruby'
+        if mod_lower.endswith('.vue'):
+            return 'vue'
+        if mod_lower.endswith('.svelte'):
+            return 'svelte'
+        if mod_lower.endswith(('.py', '.pyi')):
+            return 'python'
+
+        # 2. Only when extension is unknown, fall back to tech_stack with whole-word matching
+        ts_lower = (tech_stack or "").lower()
+        if re.search(r'\b(dart|flutter)\b', ts_lower):
+            return 'dart'
+        if re.search(r'\b(javascript|typescript)\b', ts_lower):
+            return 'js'
+        if re.search(r'\bjava\b', ts_lower):
+            return 'java'
+        if re.search(r'\bkotlin\b', ts_lower):
+            return 'kotlin'
+        if re.search(r'\bswift\b|\bswiftui\b', ts_lower):
+            return 'swift'
+        if re.search(r'\bphp\b|\blaravel\b', ts_lower):
+            return 'php'
+        if re.search(r'\basp\.?net\b|\bdotnet\b', ts_lower) or re.search(r'(?:^|[\s(/,;])c#(?:$|[\s)/,;])', ts_lower):
+            return 'csharp'
+        if re.search(r'\bruby\b|\brails\b', ts_lower):
+            return 'ruby'
+        if re.search(r'\bvue\b', ts_lower):
+            return 'vue'
+        if re.search(r'\bsvelte\b', ts_lower):
+            return 'svelte'
+        if re.search(r'\b(python|django|flask|fastapi)\b', ts_lower):
+            return 'python'
+        return None
+
     @staticmethod
     def get_code_generation_prompt(requirements_summary: str, module_name: str, tech_stack: str = None, all_files: list = None, existing_signatures: dict = None):
         import re
+        from generator.planner import PlanGenerator
         mod_lower = (module_name or "").lower()
         req_lower = (requirements_summary or "").lower()
         all_files_list = all_files or []
@@ -87,7 +211,7 @@ class PromptTemplates:
             elif mod_lower.endswith('.java'):
                 ts_candidate = "Java / Spring Boot" if re.search(r'\bspring\b', req_lower) else "Java"
             elif mod_lower.endswith(('.kt', '.kts')):
-                ts_candidate = "Kotlin / Android"
+                ts_candidate = "Kotlin / Spring Boot" if re.search(r'\bspring\b', req_lower) else "Kotlin / Android"
             elif mod_lower.endswith('.swift'):
                 ts_candidate = "Swift / SwiftUI"
             elif mod_lower.endswith('.php'):
@@ -107,39 +231,36 @@ class PromptTemplates:
                     ts_candidate = "Python / FastAPI"
                 elif re.search(r'\bflask\b', req_lower):
                     ts_candidate = "Python / Flask"
-                else:
+                elif re.search(r'\bdjango\b', req_lower):
                     ts_candidate = "Python / Django"
-            # 2. Context fallback strictly with word boundary regex (never match bare English "go")
-            elif re.search(r'\b(flutter|dart)\b', req_lower):
-                ts_candidate = "Dart / Flutter"
-            elif re.search(r'\blaravel\b', req_lower):
-                ts_candidate = "PHP / Laravel"
-            elif re.search(r'\b(ruby\s+on\s+rails|rails)\b', req_lower):
-                ts_candidate = "Ruby on Rails"
-            elif re.search(r'\b(spring\s*boot|springboot)\b', req_lower):
-                ts_candidate = "Java / Spring Boot"
-            elif re.search(r'\b(jetpack\s+compose|kotlin|android)\b', req_lower):
-                ts_candidate = "Kotlin / Android"
-            elif re.search(r'\b(swiftui|swift|ios)\b', req_lower):
-                ts_candidate = "Swift / SwiftUI"
-            elif re.search(r'\b(asp\.?\s*net|dotnet)\b', req_lower) or re.search(r'(?:^|[\s(/,;])(?:\.net|c#|csharp)(?:$|[\s)/,;])', req_lower):
-                ts_candidate = "C# / ASP.NET Core"
-            elif re.search(r'\bphp\b', req_lower):
-                ts_candidate = "PHP"
-            elif re.search(r'\b(vue\.?js|vuejs|vue)\b', req_lower):
-                ts_candidate = "Vue.js"
-            elif re.search(r'\b(sveltekit|svelte)\b', req_lower):
-                ts_candidate = "Svelte"
-            elif (
-                re.search(r'\bgolang\b|\bgo\s+language\b', req_lower)
-                or re.search(r'(?:^|[\s\'"`(])[\w./-]+\.go\b', req_lower)
-                or any(f.lower().endswith('.go') for f in all_files_list)
-            ):
+                else:
+                    ts_candidate = "Python"
+            # 2. Context fallback using PlanGenerator's strict stack detector
+            elif any(f.lower().endswith('.go') for f in all_files_list):
                 ts_candidate = "Go (Golang)"
-            elif re.search(r'\brust\b', req_lower):
-                ts_candidate = "Rust"
             else:
-                ts_candidate = tech_stack or "Full Stack Application"
+                detected_key, _ = PlanGenerator.detect_stack_from_text(requirements_summary or "")
+                key_to_label = {
+                    'flutter': "Dart / Flutter",
+                    'android_kotlin': "Kotlin / Android",
+                    'ios_swiftui': "Swift / SwiftUI",
+                    'spring_boot': "Java / Spring Boot",
+                    'laravel': "PHP / Laravel",
+                    'rails': "Ruby on Rails",
+                    'aspnet_core': "C# / ASP.NET Core",
+                    'php': "PHP",
+                    'vue': "Vue.js",
+                    'svelte': "Svelte",
+                    'django': "Python / Django",
+                    'fastapi': "Python / FastAPI",
+                    'flask': "Python / Flask",
+                    'python': "Python",
+                    'go': "Go (Golang)",
+                    'rust': "Rust",
+                    'node': "JavaScript / TypeScript",
+                    'ruby': "Ruby",
+                }
+                ts_candidate = key_to_label.get(detected_key, tech_stack or "Full Stack Application")
             tech_stack = ts_candidate
 
         context_info = []
@@ -155,88 +276,9 @@ class PromptTemplates:
             if sig_lines:
                 context_info.append("ALREADY GENERATED SIGNATURES & STRUCTURE:\n" + "\n\n".join(sig_lines))
 
-        extra_rules = []
-        if "Dart" in tech_stack or "Flutter" in tech_stack or mod_lower.endswith('.dart'):
-            extra_rules.append(
-                "CRITICAL FLUTTER / DART ENGINEERING RULES (MANDATORY):\n"
-                "1. NO CROSS-FILE PRIVATE ACCESS: In Dart, leading underscore '_' makes members library-private. "
-                "NEVER call or access '_privateMember' on an instance from another file (e.g. no _board._initializeBoard(), "
-                "no _chessEngine._isInCheck()). Any method, getter, or field intended to be called across files MUST be public (NO leading underscore).\n"
-                "2. CONSTRUCTOR COMPATIBILITY & DEFAULTS: Every class, service, and screen constructor MUST provide sensible default values "
-                "or optional parameters (e.g. `OnlineGameService({this.backendUrl = 'http://localhost:8000', this.websocketUrl = 'ws://localhost:8000/ws'})`). "
-                "Never leave a required parameter that callers might instantiate without.\n"
-                "3. SINGLE SOURCE FOR ENUMS: Define shared enums (e.g. `PlayerColor`, `GameMode`) in ONE dedicated file (e.g. `lib/models/enums.dart`). "
-                "Never duplicate enum declarations in multiple files, preventing colliding import errors.\n"
-                "4. RETURN TYPES IN LOGIC: Methods like `makeMove()` that are evaluated in conditions (`if (makeMove(...))`) MUST return `bool`, never `void`.\n"
-                "5. NULL-SAFETY ON MAPS/RECORDS: Map lookups return nullable `T?`. Always use null-coalescing `??` or null check (e.g. `_hasMoved[player]?.kingSide ?? false`).\n"
-                "6. ASSET SAFETY: Use Flutter built-in Material/Cupertino Icons (e.g. `Icons.sports_esports`, `Icons.casino`) or custom painter shapes rather than assuming non-existent PNG asset files."
-            )
-        elif mod_lower.endswith('.java') or "Java" in tech_stack:
-            extra_rules.append(
-                "CRITICAL JAVA / SPRING BOOT RULES (MANDATORY):\n"
-                "1. PACKAGE & CLASS MATCH: The public class name must match the filename and declare the exact package matching its directory path.\n"
-                "2. JAKARTA IMPORTS: Use `jakarta.*` (not legacy `javax.*`) for Spring Boot 3.x annotations and persistence.\n"
-                "3. CONSISTENT SIGNATURES: Public method signatures, DTOs, and repository interfaces must align with sibling files."
-            )
-        elif mod_lower.endswith(('.kt', '.kts')) or "Kotlin" in tech_stack:
-            extra_rules.append(
-                "CRITICAL KOTLIN / ANDROID RULES (MANDATORY):\n"
-                "1. PACKAGE & IMPORTS: Match package declarations to directory structure and import Compose/Material3 symbols cleanly.\n"
-                "2. NULL SAFETY & COMPOSABLES: Handle nullable types safely with `?.`/`?:` and keep `@Composable` functions stateless where possible."
-            )
-        elif mod_lower.endswith('.swift') or "Swift" in tech_stack:
-            extra_rules.append(
-                "CRITICAL SWIFT / SWIFTUI RULES (MANDATORY):\n"
-                "1. ACCESS CONTROL: Mark shared types and initializers `public` or `internal` consistently across files.\n"
-                "2. SWIFTUI STATE: Use `@State`, `@StateObject`, `@ObservedObject`, or `@Observable` properly and avoid force-unwrapping optionals (`!`)."
-            )
-        elif mod_lower.endswith('.php') or "PHP" in tech_stack:
-            extra_rules.append(
-                "CRITICAL PHP / LARAVEL RULES (MANDATORY):\n"
-                "1. PHP TAG & PSR-4: Start every PHP file with `<?php`, match PSR-4 namespace and class name to the file path.\n"
-                "2. SECURITY: Use parameterized queries (PDO prepared statements or Eloquent) and escape HTML output."
-            )
-        elif mod_lower.endswith(('.cs', '.csproj', '.cshtml', '.razor')) or "ASP.NET" in tech_stack or "C#" in tech_stack:
-            extra_rules.append(
-                "CRITICAL C# / ASP.NET CORE RULES (MANDATORY):\n"
-                "1. NAMESPACES & USINGS: Declare consistent namespaces and include all required `using` directives.\n"
-                "2. ASYNC & DI: Use `async`/`await` for I/O and inject services via constructors registered in `Program.cs`."
-            )
-        elif mod_lower.endswith(('.rb', '.erb', '.rake', '.ru')) or "Ruby" in tech_stack or "Rails" in tech_stack:
-            extra_rules.append(
-                "CRITICAL RUBY / RAILS RULES (MANDATORY):\n"
-                "1. CONVENTIONS: Match class/module names to snake_case filenames (e.g. `HomeController` in `home_controller.rb`).\n"
-                "2. STRONG PARAMS: Use `params.require(...).permit(...)` in Rails controllers and keep public/private method visibility clear."
-            )
-        elif mod_lower.endswith('.vue') or "Vue" in tech_stack:
-            extra_rules.append(
-                "CRITICAL VUE.JS RULES (MANDATORY):\n"
-                "1. SFC STRUCTURE: Use valid `<template>`, `<script setup>`, and optional `<style scoped>` blocks.\n"
-                "2. PROPS & EMITS: Declare `defineProps` and `defineEmits` matching parent component bindings."
-            )
-        elif mod_lower.endswith('.svelte') or "Svelte" in tech_stack:
-            extra_rules.append(
-                "CRITICAL SVELTE RULES (MANDATORY):\n"
-                "1. COMPONENT SYNTAX: Keep `<script>` at the top, export props with `export let`, and ensure relative imports match existing files."
-            )
-        elif "Python" in tech_stack or "Django" in tech_stack or mod_lower.endswith('.py'):
-            extra_rules.append(
-                "CRITICAL PYTHON / DJANGO PERFORMANCE & N+1 QUERY RULES (MANDATORY):\n"
-                "1. ZERO N+1 QUERIES: When querying models that have ForeignKey or OneToOne relationships, ALWAYS chain `.select_related('<foreign_key>')`.\n"
-                "2. PREFETCH FOR MANYTOMANY & REVERSE RELATIONS: Always chain `.prefetch_related('<relation>')` when accessing reverse relations or ManyToMany.\n"
-                "3. NO QUERIES IN LOOPS: NEVER execute Model.objects.get() or Model.objects.filter() inside a for loop. Use batch queries with `id__in=...` or pre-construct lookup dictionaries.\n"
-                "4. DATABASE AGGREGATION: Use `.annotate(count=Count('<related>'))` instead of iterating and calling `.count()` or `len()`.\n"
-                "5. INDEXING: Add `db_index=True` on fields frequently used in `.filter()` or `order_by`."
-            )
-        elif "JavaScript" in tech_stack or "TypeScript" in tech_stack or mod_lower.endswith(('.js', '.jsx', '.ts', '.tsx')):
-            extra_rules.append(
-                "CRITICAL JAVASCRIPT / TYPESCRIPT RULES (MANDATORY):\n"
-                "1. EXPORTS & IMPORTS: Export every component, interface, and utility referenced across files. Ensure imported relative paths match existing files.\n"
-                "2. PROPS INTEGRITY: Component props must match invocations. Provide default values for optional props."
-            )
-
-        if extra_rules:
-            context_info.append("\n".join(extra_rules))
+        rule_key = PromptTemplates._select_rule_key(mod_lower, tech_stack)
+        if rule_key and rule_key in PromptTemplates._CODEGEN_RULES:
+            context_info.append(PromptTemplates._CODEGEN_RULES[rule_key])
 
         extra_context = ("\n\n" + "\n\n".join(context_info)) if context_info else ""
 

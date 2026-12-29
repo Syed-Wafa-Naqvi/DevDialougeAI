@@ -90,6 +90,11 @@ class FilePlanner:
             "models.py",
             "templates/index.html",
         ],
+        'python': [
+            "main.py",
+            "utils.py",
+            "requirements.txt",
+        ],
         'node': [
             "package.json",
             "server.js",
@@ -159,7 +164,7 @@ class FilePlanner:
                                 continue
                         # Ensure a non-Django stack did not get a generic Django mock response
                         if len(cleaned) >= 2:
-                            if detected_stack and detected_stack not in ('django', 'fastapi', 'flask'):
+                            if detected_stack and detected_stack not in ('django', 'fastapi', 'flask', 'python'):
                                 if all(p.endswith('.py') or p == 'templates/index.html' for p in cleaned):
                                     cleaned = []
                             if len(cleaned) >= 2:

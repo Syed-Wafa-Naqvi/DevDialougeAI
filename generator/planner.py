@@ -185,6 +185,10 @@ class PlanGenerator:
             "STACK RULES (Python / Flask):\n"
             "- Required files: app.py, models.py, templates/, and requirements.txt."
         ),
+        'python': (
+            "STACK RULES (Python):\n"
+            "- Required files: main.py (or focused entry script), modular helper modules, and requirements.txt if third-party packages are used."
+        ),
         'node': (
             "STACK RULES (Node.js / JavaScript / TypeScript):\n"
             "- Required files: package.json (with accurate scripts such as \"start\" or \"dev\"), entry point (e.g. server.js or src/main.tsx), and organized routes/components."
@@ -227,58 +231,106 @@ class PlanGenerator:
         """
         Detects the target stack from an SRS summary or tech stack description.
         Returns (stack_key, defaulted_mobile_to_flutter: bool).
-        Explicitly named technologies are always respected.
-        If the user asks for a mobile app without naming a technology, defaults to 'flutter'.
-        Never matches bare English 'go' (e.g. 'go to the cart') as Golang.
-        """
-        t = (text or "").lower()
 
-        # Specific frameworks & platforms first
-        if re.search(r'\b(flutter|dart)\b', t):
-            return 'flutter', False
-        if re.search(r'\breact\s+native\b', t):
-            return 'node', False
-        if re.search(r'\b(jetpack\s+compose|android\s+kotlin|kotlin\s+android)\b', t) or (
-            re.search(r'\bandroid\b', t) and not re.search(r'\b(ios|swift|swiftui)\b', t)
-        ) or re.search(r'\bkotlin\b', t):
-            return 'android_kotlin', False
-        if re.search(r'\b(swiftui|swift|ios\s+app|iphone\s+app|ipad\s+app|xcodegen|xcode)\b', t) or re.search(r'\bios\b', t):
-            return 'ios_swiftui', False
-        if re.search(r'\blaravel\b', t):
-            return 'laravel', False
-        if re.search(r'\b(ruby\s+on\s+rails|rails)\b', t):
-            return 'rails', False
+        Precedence:
+        1. Strip explicitly negated technologies (e.g. 'not Flutter', 'without Django').
+        2. Named backend/web frameworks (Spring Boot, Laravel, Django, FastAPI, Flask,
+           Rails, ASP.NET Core, React Native, Flutter, Vue, Svelte) win over platform mentions.
+        3. Explicit native mobile technologies (Kotlin/Jetpack Compose/'native Android',
+           Swift/SwiftUI/Xcode/'native iOS').
+        4. Named programming languages (PHP, Rust, Go in programming context, Node/JS/TS,
+           Java, Ruby, plain Python).
+        5. Mobile platform requests with no named technology (mobile app, Android app,
+           iOS/iPhone app, or Android+iOS together) -> default to Flutter with assumption flag.
+        """
+        raw = (text or "").strip().lower()
+        if not raw:
+            return None, False
+
+        # Remove explicitly negated tech mentions such as "not Flutter" or "avoid Django"
+        t = re.sub(
+            r'\b(?:not|no|without|instead\s+of|avoid|don\'?t\s+use|do\s+not\s+use)\s+'
+            r'(?:using\s+)?(?:flutter|dart|django|flask|fastapi|rails|ruby\s+on\s+rails|laravel|'
+            r'react\s+native|react|vue\.?js|vue|svelte|kotlin|swiftui|swift|java|spring\s*boot|'
+            r'php|ruby|python|golang|go|rust|node\.?js|node|express\.?js|express)\b',
+            ' ',
+            raw,
+        )
+
+        # 1. Explicit backend & web frameworks (checked BEFORE generic mobile platform words)
         if re.search(r'\b(spring\s*boot|springboot|spring\s+framework)\b', t):
             return 'spring_boot', False
-        if re.search(r'\b(asp\.?\s*net|dotnet|blazor)\b', t) or re.search(r'(?:^|[\s(/,;])(?:\.net|c#|csharp)(?:$|[\s)/,;])', t):
-            return 'aspnet_core', False
-        if re.search(r'\bphp\b', t):
-            return 'php', False
-        if re.search(r'\b(vue\.?js|vuejs|vue|nuxt)\b', t):
-            return 'vue', False
-        if re.search(r'\b(sveltekit|svelte)\b', t):
-            return 'svelte', False
+        if re.search(r'\blaravel\b', t):
+            return 'laravel', False
         if re.search(r'\bdjango\b', t):
             return 'django', False
         if re.search(r'\bfastapi\b', t):
             return 'fastapi', False
         if re.search(r'\bflask\b', t):
             return 'flask', False
+        if (
+            re.search(r'\bruby\s+on\s+rails\b', t)
+            or re.match(r'^\s*rails\s*$', t)
+            or re.search(r'\b(?:in|using|with|built\s+with|written\s+in)\s+rails\b', t)
+            or re.search(r'\brails\s+(?:app|application|api|backend|server|project|framework|website|web|mvc|blog|site)\b', t)
+        ):
+            return 'rails', False
+        if re.search(r'\b(asp\.?\s*net|dotnet|blazor)\b', t) or re.search(r'(?:^|[\s(/,;])(?:\.net|c#|csharp)(?:$|[\s)/,;])', t):
+            return 'aspnet_core', False
+        if re.search(r'\breact\s+native\b', t):
+            return 'node', False
+        if re.search(r'\b(flutter|dart)\b', t):
+            return 'flutter', False
+        if re.search(r'\b(vue\.?js|vuejs|vue|nuxt)\b', t):
+            return 'vue', False
+        if re.search(r'\b(sveltekit|svelte)\b', t):
+            return 'svelte', False
+
+        # 2. Explicit native mobile technologies
+        if re.search(r'\b(jetpack\s+compose|kotlin|native\s+android)\b', t):
+            return 'android_kotlin', False
+        if (
+            re.search(r'\b(swiftui|xcodegen|xcode|native\s+ios)\b', t)
+            or re.match(r'^\s*swift\s*$', t)
+            or re.search(r'\b(?:in|using|with|built\s+with|written\s+in)\s+swift\b', t)
+            or re.search(r'\bswift\s+(?:app|application|ios|mac|macos|package|project|code|language|server|vapor|backend|api)\b', t)
+            or (re.search(r'\bswift\b', t) and re.search(r'\b(ios|iphone|ipad|macos)\b', t))
+        ):
+            return 'ios_swiftui', False
+
+        # 3. Explicit programming languages
+        if re.search(r'\bphp\b', t):
+            return 'php', False
         if re.search(r'\b(rust|cargo)\b', t):
             return 'rust', False
-        if re.search(r'\bgolang\b|\bgo\s+language\b', t) or re.search(r'(?:^|[\s\'"`(])[\w./-]+\.go\b', t):
+        if (
+            re.match(r'^\s*go\s*$', t)
+            or re.search(r'\bgolang\b|\bgo\s+language\b', t)
+            or re.search(r'\b(?:written\s+in|built\s+(?:in|with)|using|in)\s+go\b', t)
+            or re.search(r'\bgo\s+(?:rest\s+api|api|backend|server|service|microservice|cli|app|application|web|project|framework|gin|fiber|echo)\b', t)
+            or re.search(r'(?:^|[\s\'"`(])[\w./-]+\.go\b', t)
+        ):
             return 'go', False
-        if re.search(r'\b(node\.?js|nodejs|express|next\.?js|nextjs|react|typescript|javascript|vite)\b', t):
+        if (
+            re.search(r'\b(node\.?js|nodejs|next\.?js|nextjs|express\.?js|react|typescript|javascript|vite)\b', t)
+            or re.match(r'^\s*(?:node|express)\s*$', t)
+            or re.search(r'\b(?:in|using|with|built\s+with|written\s+in)\s+(?:node|express)\b', t)
+            or re.search(r'\b(?:node|express)\s+(?:app|application|api|backend|server|router|middleware|framework|project|service)\b', t)
+        ):
             return 'node', False
         if re.search(r'\bjava\b', t):
             return 'spring_boot', False
         if re.search(r'\bruby\b', t):
             return 'ruby', False
         if re.search(r'\bpython\b', t):
-            return 'django', False
+            return 'python', False
 
-        # Mobile app requested with no named technology -> default to Flutter
-        if re.search(r'\b(mobile\s+app|mobile\s+application|smartphone\s+app|phone\s+app|cross[- ]platform\s+app)\b', t):
+        # 4. Mobile app or mobile platform(s) requested with NO named technology -> default to Flutter
+        if re.search(
+            r'\b(mobile\s+app|mobile\s+application|smartphone\s+app|phone\s+app|cross[- ]platform\s+app|'
+            r'android\s+app|android\s+application|ios\s+app|iphone\s+app|ipad\s+app)\b',
+            t,
+        ) or (re.search(r'\bandroid\b', t) and re.search(r'\b(ios|iphone|ipad)\b', t)):
             return 'flutter', True
 
         return None, False
