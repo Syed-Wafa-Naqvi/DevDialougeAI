@@ -1727,6 +1727,214 @@ class Issue27PathSafetyAndLimitsTestCase(TestCase):
                 EditProtocolEngine.validate_operations(payload, existing)
 
 
+class Fix29MultiStackPlanningAndCodegenTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='fix29user', email='fix29@example.com', password='Password123!')
+        self.session = Session.objects.create(user=self.user, title="Fix29 Session")
+
+    def test_planner_detect_stack_and_targeted_rules_only(self):
+        cases = [
+            ("Build a Flutter e-commerce app", "flutter", "pubspec.yaml", "XcodeGen"),
+            ("Android app with Jetpack Compose in Kotlin", "android_kotlin", "settings.gradle.kts", "laravel/framework"),
+            ("iOS SwiftUI habit tracker", "ios_swiftui", "project.yml", "settings.gradle.kts"),
+            ("Spring Boot REST API for orders", "spring_boot", "pom.xml", "Gemfile"),
+            ("Laravel inventory management portal", "laravel", "laravel/framework", "Microsoft.NET.Sdk.Web"),
+            ("Ruby on Rails blog with comments", "rails", "config/routes.rb", "laravel/framework"),
+            ("ASP.NET Core web API in C#", "aspnet_core", ".csproj", "pubspec.yaml"),
+            ("Plain PHP contact form site", "php", "public/index.php", "laravel/framework"),
+            ("Vue 3 dashboard with Vite", "vue", "src/App.vue", "src/App.svelte"),
+            ("Svelte task tracker", "svelte", "src/App.svelte", "src/App.vue"),
+        ]
+        for srs, expected_stack, must_include, must_exclude in cases:
+            stack, defaulted = PlanGenerator.detect_stack_from_text(srs)
+            self.assertEqual(stack, expected_stack, f"Failed for: {srs}")
+            self.assertFalse(defaulted)
+            prompt = PlanGenerator.build_system_prompt(srs)
+            self.assertIn(must_include, prompt, f"Missing expected rule in prompt for {expected_stack}")
+            self.assertNotIn(must_exclude, prompt, f"Leaked unrelated stack rule in prompt for {expected_stack}")
+            self.assertIn("Maximum files allowed:", prompt)
+            self.assertIn("Allowed file extensions:", prompt)
+
+    def test_mobile_app_defaults_to_flutter_and_respects_named_tech(self):
+        import json
+        from unittest.mock import patch
+
+        stack, defaulted = PlanGenerator.detect_stack_from_text("Build a mobile app for tracking daily workouts.")
+        self.assertEqual(stack, "flutter")
+        self.assertTrue(defaulted)
+        sys_prompt = PlanGenerator.build_system_prompt("Build a mobile app for tracking daily workouts.")
+        self.assertIn("Flutter", sys_prompt)
+        self.assertIn("assumptions", sys_prompt)
+
+        # Named mobile technologies must always be respected
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Build a mobile app in Kotlin"), ("android_kotlin", False))
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Build an iOS mobile app with SwiftUI"), ("ios_swiftui", False))
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Build a mobile app using React Native"), ("node", False))
+
+        # generate_plan records Flutter assumption even if LLM omits it
+        fake_plan = {
+            "project_name": "workout_app",
+            "stack": {"language": "dart", "framework": "flutter", "database": "sqlite", "other": []},
+            "files": [
+                {"path": "pubspec.yaml", "purpose": "deps", "depends_on": [], "exports": []},
+                {"path": "lib/main.dart", "purpose": "entry", "depends_on": ["pubspec.yaml"], "exports": []},
+            ],
+            "assumptions": [],
+        }
+        with patch("llm_engine.router.LLMRouter.generate", return_value=json.dumps(fake_plan)):
+            plan = PlanGenerator.generate_plan("Build a mobile app for tracking daily workouts.", self.session)
+        self.assertTrue(any("flutter" in a.lower() for a in plan.plan_data.get("assumptions", [])))
+
+    def test_go_word_in_normal_text_does_not_select_golang(self):
+        from generator.file_planner import FilePlanner
+        from llm_engine.prompt_templates import PromptTemplates
+
+        srs = "E-commerce website in PHP where users can go to the cart and checkout."
+        self.assertEqual(PlanGenerator.detect_stack_from_text(srs), ("php", False))
+
+        srs_generic = "A store where users can go to the cart and pay."
+        stack, _ = PlanGenerator.detect_stack_from_text(srs_generic)
+        self.assertNotEqual(stack, "go")
+
+        prompt = PromptTemplates.get_code_generation_prompt(srs_generic, "index.html")
+        self.assertNotIn("Go (Golang)", prompt)
+
+        # Explicit golang / Go language / .go file MUST select Go
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Build an API in golang"), ("go", False))
+        self.assertEqual(PlanGenerator.detect_stack_from_text("Build a CLI using Go language"), ("go", False))
+        self.assertIn("Go (Golang)", PromptTemplates.get_code_generation_prompt("Simple server", "main.go"))
+        self.assertIn("Go (Golang)", PromptTemplates.get_code_generation_prompt("Use golang for API", "Dockerfile"))
+        self.assertIn("Go (Golang)", PromptTemplates.get_code_generation_prompt("Use Go language for API", "Dockerfile"))
+
+        # Mode 2 should not pick Go for "go to the cart"
+        mods = FilePlanner.get_module_list("Shop where users can go to the cart in PHP")
+        self.assertNotIn("go.mod", mods)
+        self.assertTrue(any(m.endswith(".php") for m in mods))
+
+    def test_mode2_file_planner_does_not_fallback_to_django(self):
+        from generator.file_planner import FilePlanner
+
+        laravel_files = FilePlanner.get_module_list("Laravel")
+        self.assertIn("composer.json", laravel_files)
+        self.assertTrue(any(f.endswith(".php") for f in laravel_files))
+        self.assertNotIn("models.py", laravel_files)
+
+        kotlin_files = FilePlanner.get_module_list("Android Kotlin")
+        self.assertIn("settings.gradle.kts", kotlin_files)
+        self.assertIn("app/build.gradle.kts", kotlin_files)
+        self.assertTrue(any(f.endswith(".kt") for f in kotlin_files))
+        self.assertNotIn("models.py", kotlin_files)
+
+        for stack_name, expected_ext in [
+            ("iOS SwiftUI", ".swift"),
+            ("Rails", ".rb"),
+            ("ASP.NET Core", ".cs"),
+            ("Vue", ".vue"),
+            ("Svelte", ".svelte"),
+        ]:
+            mods = FilePlanner.get_module_list(stack_name)
+            self.assertTrue(any(m.endswith(expected_ext) for m in mods), f"Failed Mode 2 fallback for {stack_name}: {mods}")
+            self.assertNotIn("models.py", mods)
+
+    def test_code_generation_prompt_detects_all_extensions_and_adds_rules(self):
+        from llm_engine.prompt_templates import PromptTemplates
+
+        ext_cases = [
+            ("src/main/java/App.java", "Java", "CRITICAL JAVA / SPRING BOOT RULES"),
+            ("app/MainActivity.kt", "Kotlin", "CRITICAL KOTLIN / ANDROID RULES"),
+            ("Sources/ContentView.swift", "Swift", "CRITICAL SWIFT / SWIFTUI RULES"),
+            ("app/Http/Controllers/HomeController.php", "PHP", "CRITICAL PHP / LARAVEL RULES"),
+            ("Controllers/ItemsController.cs", "C# / ASP.NET Core", "CRITICAL C# / ASP.NET CORE RULES"),
+            ("app/controllers/home_controller.rb", "Ruby", "CRITICAL RUBY / RAILS RULES"),
+            ("src/App.vue", "Vue.js", "CRITICAL VUE.JS RULES"),
+            ("src/App.svelte", "Svelte", "CRITICAL SVELTE RULES"),
+        ]
+        for filename, expected_stack, expected_rule in ext_cases:
+            prompt = PromptTemplates.get_code_generation_prompt("Build a web app", filename)
+            self.assertIn(f"Tech Stack: {expected_stack}", prompt)
+            self.assertIn(expected_rule, prompt)
+
+    def test_extract_signatures_for_java_kotlin_swift_csharp_php_ruby(self):
+        from generator.code_builder import CodeBuilder
+
+        files = {
+            "UserService.java": (
+                "package com.demo;\n"
+                "public class UserService {\n"
+                "    private void secret() {}\n"
+                "    public String findUser(Long id) { return \"a\"; }\n"
+                "}\n"
+            ),
+            "UserRepo.kt": (
+                "package com.demo\n"
+                "data class User(val id: Int)\n"
+                "class UserRepo {\n"
+                "    private fun helper() {}\n"
+                "    suspend fun getUser(id: Int): User? = null\n"
+                "}\n"
+            ),
+            "AuthService.swift": (
+                "public struct AuthService {\n"
+                "    private func hidden() {}\n"
+                "    public func login(email: String) async throws -> Bool { return true }\n"
+                "}\n"
+            ),
+            "OrderController.cs": (
+                "namespace Demo.Controllers;\n"
+                "public class OrderController {\n"
+                "    private void Helper() {}\n"
+                "    public async Task<string> GetOrder(int id) { return \"ok\"; }\n"
+                "}\n"
+            ),
+            "OrderService.php": (
+                "<?php\n"
+                "namespace App\\Services;\n"
+                "class OrderService {\n"
+                "    private function secret(): void {}\n"
+                "    public function createOrder(array $data): int { return 1; }\n"
+                "}\n"
+            ),
+            "order_service.rb": (
+                "class OrderService < BaseService\n"
+                "  def create(attrs)\n"
+                "    attrs\n"
+                "  end\n"
+                "  private\n"
+                "  def secret_helper\n"
+                "  end\n"
+                "end\n"
+            ),
+        }
+
+        sigs = CodeBuilder.extract_signatures(files)
+
+        self.assertIn("class UserService", sigs["UserService.java"])
+        self.assertIn("findUser(Long id)", sigs["UserService.java"])
+        self.assertNotIn("secret", sigs["UserService.java"])
+
+        self.assertIn("class User", sigs["UserRepo.kt"])
+        self.assertIn("class UserRepo", sigs["UserRepo.kt"])
+        self.assertIn("fun getUser(id: Int): User?", sigs["UserRepo.kt"])
+        self.assertNotIn("helper", sigs["UserRepo.kt"])
+
+        self.assertIn("struct AuthService", sigs["AuthService.swift"])
+        self.assertIn("func login(email: String) -> Bool", sigs["AuthService.swift"])
+        self.assertNotIn("hidden", sigs["AuthService.swift"])
+
+        self.assertIn("class OrderController", sigs["OrderController.cs"])
+        self.assertIn("GetOrder(int id)", sigs["OrderController.cs"])
+        self.assertNotIn("Helper", sigs["OrderController.cs"])
+
+        self.assertIn("class OrderService", sigs["OrderService.php"])
+        self.assertIn("function createOrder(array $data): int", sigs["OrderService.php"])
+        self.assertNotIn("secret", sigs["OrderService.php"])
+
+        self.assertIn("class OrderService < BaseService", sigs["order_service.rb"])
+        self.assertIn("def create(attrs)", sigs["order_service.rb"])
+        self.assertNotIn("secret_helper", sigs["order_service.rb"])
+
+
+
 
 
 

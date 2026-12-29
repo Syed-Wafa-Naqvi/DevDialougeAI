@@ -121,28 +121,196 @@ class PlanValidator:
         }
 
 class PlanGenerator:
+    STACK_RULES = {
+        'flutter': (
+            "STACK RULES (Flutter / Dart):\n"
+            "- Required files: pubspec.yaml, lib/main.dart, plus organized models/screens/widgets under lib/ and test/widget_test.dart.\n"
+            "- Use Material 3 widgets, single source for shared enums, public cross-file members (no leading underscore), and built-in Material/Cupertino icons."
+        ),
+        'android_kotlin': (
+            "STACK RULES (Android / Kotlin + Jetpack Compose):\n"
+            "- Required files: settings.gradle.kts, build.gradle.kts, app/build.gradle.kts, app/src/main/AndroidManifest.xml, and app/src/main/java/<package>/MainActivity.kt.\n"
+            "- Use Jetpack Compose with Material3, Kotlin DSL Gradle scripts, and valid package declarations. Do not include .jar binaries."
+        ),
+        'ios_swiftui': (
+            "STACK RULES (iOS / SwiftUI):\n"
+            "- Required files: project.yml (XcodeGen spec), Sources/<AppName>App.swift (@main), Sources/ContentView.swift, Resources/Info.plist.\n"
+            "- Use XcodeGen project.yml to define targets and settings. Do NOT generate raw .pbxproj files."
+        ),
+        'spring_boot': (
+            "STACK RULES (Java / Spring Boot):\n"
+            "- Required files: pom.xml (or build.gradle), src/main/resources/application.properties, src/main/java/<package>/Application.java (@SpringBootApplication), plus controller/service/repository/model classes.\n"
+            "- Target Spring Boot 3.x (jakarta.* imports) with standard Maven/Gradle directory layout."
+        ),
+        'laravel': (
+            "STACK RULES (PHP / Laravel):\n"
+            "- Required files: composer.json (requiring laravel/framework), .env.example, routes/web.php (or routes/api.php), app/Http/Controllers/..., app/Models/..., database/migrations/..., and resources/views/... for web apps.\n"
+            "- Follow PSR-4 namespaces under App\\, Eloquent ORM models, and Laravel routing."
+        ),
+        'rails': (
+            "STACK RULES (Ruby on Rails):\n"
+            "- Required files: Gemfile (including gem 'rails'), config/routes.rb, app/controllers/..., app/models/..., app/views/..., and db/migrate/....\n"
+            "- Follow Rails MVC conventions, RESTful routes, and ActiveRecord migrations."
+        ),
+        'aspnet_core': (
+            "STACK RULES (C# / ASP.NET Core):\n"
+            "- Required files: <AppName>.csproj (Microsoft.NET.Sdk.Web, net8.0), Program.cs, appsettings.json, plus Controllers/ and Models/ (or minimal API endpoints).\n"
+            "- Use clean C# namespaces, dependency injection, and nullable reference types."
+        ),
+        'php': (
+            "STACK RULES (Plain PHP):\n"
+            "- Required files: public/index.php (or index.php), plus modular src/ classes and templates/ views.\n"
+            "- Use modern PHP 8.x with strict types and PDO prepared statements for database access."
+        ),
+        'vue': (
+            "STACK RULES (Vue 3 + Vite):\n"
+            "- Required files: package.json (with vue, vite, @vitejs/plugin-vue, and \"dev\": \"vite\"), index.html, vite.config.js (or .ts), src/main.js (or .ts), src/App.vue, and src/components/....\n"
+            "- Use Vue 3 <script setup> single-file components."
+        ),
+        'svelte': (
+            "STACK RULES (Svelte + Vite):\n"
+            "- Required files: package.json (with svelte, vite, @sveltejs/vite-plugin-svelte, and \"dev\": \"vite\"), index.html, vite.config.js (or .ts), src/main.js (or .ts), src/App.svelte, and src/lib/....\n"
+            "- Use clean Svelte components and reactive stores."
+        ),
+        'django': (
+            "STACK RULES (Python / Django):\n"
+            "- Required files: manage.py, project settings/urls, app models.py, views.py, urls.py, templates/, and requirements.txt.\n"
+            "- Use select_related/prefetch_related to avoid N+1 queries and include Django tests."
+        ),
+        'fastapi': (
+            "STACK RULES (Python / FastAPI):\n"
+            "- Required files: main.py (exposing FastAPI app), models.py, schemas.py, database.py, and requirements.txt."
+        ),
+        'flask': (
+            "STACK RULES (Python / Flask):\n"
+            "- Required files: app.py, models.py, templates/, and requirements.txt."
+        ),
+        'node': (
+            "STACK RULES (Node.js / JavaScript / TypeScript):\n"
+            "- Required files: package.json (with accurate scripts such as \"start\" or \"dev\"), entry point (e.g. server.js or src/main.tsx), and organized routes/components."
+        ),
+        'go': (
+            "STACK RULES (Go / Golang):\n"
+            "- Required files: go.mod, main.go, and organized packages (handlers/, models/)."
+        ),
+        'rust': (
+            "STACK RULES (Rust):\n"
+            "- Required files: Cargo.toml, src/main.rs, and modular src/ files."
+        ),
+    }
+
     SYSTEM_PROMPT = (
         "You are an expert software architect. Analyze the SRS requirements summary and generate a strict JSON project plan.\n"
         "Schema:\n"
         "{\n"
         '  "project_name": "app_name",\n'
-        '  "stack": {"language": "python", "framework": "django", "database": "sqlite", "other": []},\n'
+        '  "stack": {"language": "<language>", "framework": "<framework>", "database": "<database>", "other": []},\n'
         '  "files": [\n'
         '    {\n'
-        '      "path": "todo/models.py",\n'
-        '      "purpose": "Task model definition",\n'
+        '      "path": "src/main.<ext>",\n'
+        '      "purpose": "Application entry point",\n'
         '      "depends_on": [],\n'
-        '      "exports": [{"name": "Task", "kind": "class", "signature": "Task(models.Model)"}]\n'
+        '      "exports": [{"name": "App", "kind": "class", "signature": "class App"}]\n'
         '    }\n'
         '  ],\n'
-        '  "dependencies": ["django>=5.0"],\n'
-        '  "entry_points": ["manage.py"],\n'
-        '  "check_commands": ["python manage.py check"],\n'
-        '  "test_commands": ["python manage.py test"],\n'
-        '  "assumptions": ["Standard SQLite database"]\n'
+        '  "dependencies": ["<package-or-library>"],\n'
+        '  "entry_points": ["src/main.<ext>"],\n'
+        '  "check_commands": [],\n'
+        '  "test_commands": [],\n'
+        '  "assumptions": ["<explicit assumptions>"]\n'
         "}\n"
         "Return ONLY valid JSON."
     )
+
+    @classmethod
+    def detect_stack_from_text(cls, text: str) -> tuple:
+        """
+        Detects the target stack from an SRS summary or tech stack description.
+        Returns (stack_key, defaulted_mobile_to_flutter: bool).
+        Explicitly named technologies are always respected.
+        If the user asks for a mobile app without naming a technology, defaults to 'flutter'.
+        Never matches bare English 'go' (e.g. 'go to the cart') as Golang.
+        """
+        t = (text or "").lower()
+
+        # Specific frameworks & platforms first
+        if re.search(r'\b(flutter|dart)\b', t):
+            return 'flutter', False
+        if re.search(r'\breact\s+native\b', t):
+            return 'node', False
+        if re.search(r'\b(jetpack\s+compose|android\s+kotlin|kotlin\s+android)\b', t) or (
+            re.search(r'\bandroid\b', t) and not re.search(r'\b(ios|swift|swiftui)\b', t)
+        ) or re.search(r'\bkotlin\b', t):
+            return 'android_kotlin', False
+        if re.search(r'\b(swiftui|swift|ios\s+app|iphone\s+app|ipad\s+app|xcodegen|xcode)\b', t) or re.search(r'\bios\b', t):
+            return 'ios_swiftui', False
+        if re.search(r'\blaravel\b', t):
+            return 'laravel', False
+        if re.search(r'\b(ruby\s+on\s+rails|rails)\b', t):
+            return 'rails', False
+        if re.search(r'\b(spring\s*boot|springboot|spring\s+framework)\b', t):
+            return 'spring_boot', False
+        if re.search(r'\b(asp\.?\s*net|dotnet|blazor)\b', t) or re.search(r'(?:^|[\s(/,;])(?:\.net|c#|csharp)(?:$|[\s)/,;])', t):
+            return 'aspnet_core', False
+        if re.search(r'\bphp\b', t):
+            return 'php', False
+        if re.search(r'\b(vue\.?js|vuejs|vue|nuxt)\b', t):
+            return 'vue', False
+        if re.search(r'\b(sveltekit|svelte)\b', t):
+            return 'svelte', False
+        if re.search(r'\bdjango\b', t):
+            return 'django', False
+        if re.search(r'\bfastapi\b', t):
+            return 'fastapi', False
+        if re.search(r'\bflask\b', t):
+            return 'flask', False
+        if re.search(r'\b(rust|cargo)\b', t):
+            return 'rust', False
+        if re.search(r'\bgolang\b|\bgo\s+language\b', t) or re.search(r'(?:^|[\s\'"`(])[\w./-]+\.go\b', t):
+            return 'go', False
+        if re.search(r'\b(node\.?js|nodejs|express|next\.?js|nextjs|react|typescript|javascript|vite)\b', t):
+            return 'node', False
+        if re.search(r'\bjava\b', t):
+            return 'spring_boot', False
+        if re.search(r'\bruby\b', t):
+            return 'ruby', False
+        if re.search(r'\bpython\b', t):
+            return 'django', False
+
+        # Mobile app requested with no named technology -> default to Flutter
+        if re.search(r'\b(mobile\s+app|mobile\s+application|smartphone\s+app|phone\s+app|cross[- ]platform\s+app)\b', t):
+            return 'flutter', True
+
+        return None, False
+
+    @classmethod
+    def build_system_prompt(cls, srs_summary: str) -> str:
+        stack_key, defaulted_mobile = cls.detect_stack_from_text(srs_summary)
+        parts = [cls.SYSTEM_PROMPT]
+
+        if stack_key and stack_key in cls.STACK_RULES:
+            parts.append(cls.STACK_RULES[stack_key])
+
+        if defaulted_mobile:
+            parts.append(
+                "MOBILE APP DEFAULT:\n"
+                "The user requested a mobile app without specifying a technology. "
+                "Use Flutter (Dart) and explicitly record this choice in the \"assumptions\" array."
+            )
+
+        allowed_exts = ", ".join(sorted(PathSafetyManager.ALLOWED_EXTENSIONS))
+        allowed_special = ", ".join(sorted(PathSafetyManager.ALLOWED_SPECIAL_FILES))
+        allowed_dots = ", ".join(sorted(PathSafetyManager.ALLOWED_DOTFILES))
+        max_files = PathSafetyManager.get_max_files_per_project()
+
+        parts.append(
+            "FILE CONSTRAINTS:\n"
+            f"- Maximum files allowed: {max_files}.\n"
+            f"- Allowed file extensions: {allowed_exts}.\n"
+            f"- Allowed extensionless files: {allowed_special}.\n"
+            f"- Allowed dotfiles (file names only, never folders): {allowed_dots}."
+        )
+        return "\n\n".join(parts)
 
     @classmethod
     def generate_plan(cls, srs_summary: str, session, provider_name: str = None) -> 'ProjectPlan':
@@ -150,6 +318,8 @@ class PlanGenerator:
         from chat.models import ProjectPlan
         from generator.protocol import EditProtocolEngine
 
+        _, defaulted_mobile = cls.detect_stack_from_text(srs_summary)
+        system_prompt = cls.build_system_prompt(srs_summary)
         prompt = f"SRS Requirements Summary:\n{srs_summary}\n\nGenerate the complete multi-file project architecture plan in JSON format."
 
         attempts = 0
@@ -161,7 +331,7 @@ class PlanGenerator:
 
             raw_resp = LLMRouter.generate(
                 prompt=curr_prompt,
-                system_prompt=cls.SYSTEM_PROMPT,
+                system_prompt=system_prompt,
                 provider_name=provider_name,
                 purpose='plan',
                 session=session,
@@ -173,6 +343,16 @@ class PlanGenerator:
                 result = PlanValidator.validate_and_sort_plan(plan_data)
                 clean_plan = result['clean_plan']
                 gen_order = result['generation_order']
+
+                if defaulted_mobile:
+                    assumptions = clean_plan.get('assumptions')
+                    if not isinstance(assumptions, list):
+                        assumptions = []
+                    if not any('flutter' in str(a).lower() for a in assumptions):
+                        assumptions.append(
+                            "Defaulted to Flutter for cross-platform mobile development because no specific mobile technology was named."
+                        )
+                    clean_plan['assumptions'] = assumptions
 
                 latest_plan = session.plans.order_by('-version').first()
                 new_version = (latest_plan.version + 1) if latest_plan else 1

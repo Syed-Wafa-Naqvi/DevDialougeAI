@@ -70,30 +70,71 @@ class PromptTemplates:
     @staticmethod
     def get_code_generation_prompt(requirements_summary: str, module_name: str, tech_stack: str = None, all_files: list = None, existing_signatures: dict = None):
         import re
+        mod_lower = (module_name or "").lower()
+        req_lower = (requirements_summary or "").lower()
+        all_files_list = all_files or []
+
         if not tech_stack or tech_stack == "Python/Django":
             ts_candidate = None
-            req_lower = (requirements_summary or "").lower()
-            
-            # 1. Primary check by explicit file extension (prevents text like 'trusted' from triggering Rust)
-            if module_name.endswith(('.dart', '.yaml')):
+
+            # 1. Primary check by explicit file extension
+            if mod_lower.endswith(('.dart',)) or mod_lower == 'pubspec.yaml':
                 ts_candidate = "Dart / Flutter"
-            elif module_name.endswith('.go'):
+            elif mod_lower.endswith('.go'):
                 ts_candidate = "Go (Golang)"
-            elif module_name.endswith('.rs'):
+            elif mod_lower.endswith('.rs'):
                 ts_candidate = "Rust"
-            elif module_name.endswith(('.js', '.jsx', '.ts', '.tsx')):
+            elif mod_lower.endswith('.java'):
+                ts_candidate = "Java / Spring Boot" if re.search(r'\bspring\b', req_lower) else "Java"
+            elif mod_lower.endswith(('.kt', '.kts')):
+                ts_candidate = "Kotlin / Android"
+            elif mod_lower.endswith('.swift'):
+                ts_candidate = "Swift / SwiftUI"
+            elif mod_lower.endswith('.php'):
+                ts_candidate = "PHP / Laravel" if re.search(r'\blaravel\b', req_lower) else "PHP"
+            elif mod_lower.endswith(('.cs', '.csproj', '.cshtml', '.razor')):
+                ts_candidate = "C# / ASP.NET Core"
+            elif mod_lower.endswith(('.rb', '.erb', '.rake', '.ru')) or mod_lower == 'gemfile':
+                ts_candidate = "Ruby on Rails" if re.search(r'\brails\b', req_lower) else "Ruby"
+            elif mod_lower.endswith('.vue'):
+                ts_candidate = "Vue.js"
+            elif mod_lower.endswith('.svelte'):
+                ts_candidate = "Svelte"
+            elif mod_lower.endswith(('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs')):
                 ts_candidate = "JavaScript / TypeScript"
-            elif module_name.endswith('.py'):
+            elif mod_lower.endswith('.py'):
                 if re.search(r'\bfastapi\b', req_lower):
                     ts_candidate = "Python / FastAPI"
                 elif re.search(r'\bflask\b', req_lower):
                     ts_candidate = "Python / Flask"
                 else:
                     ts_candidate = "Python / Django"
-            # 2. Context fallback strictly with word boundary regex
+            # 2. Context fallback strictly with word boundary regex (never match bare English "go")
             elif re.search(r'\b(flutter|dart)\b', req_lower):
                 ts_candidate = "Dart / Flutter"
-            elif re.search(r'\bgo(lang)?\b', req_lower):
+            elif re.search(r'\blaravel\b', req_lower):
+                ts_candidate = "PHP / Laravel"
+            elif re.search(r'\b(ruby\s+on\s+rails|rails)\b', req_lower):
+                ts_candidate = "Ruby on Rails"
+            elif re.search(r'\b(spring\s*boot|springboot)\b', req_lower):
+                ts_candidate = "Java / Spring Boot"
+            elif re.search(r'\b(jetpack\s+compose|kotlin|android)\b', req_lower):
+                ts_candidate = "Kotlin / Android"
+            elif re.search(r'\b(swiftui|swift|ios)\b', req_lower):
+                ts_candidate = "Swift / SwiftUI"
+            elif re.search(r'\b(asp\.?\s*net|dotnet)\b', req_lower) or re.search(r'(?:^|[\s(/,;])(?:\.net|c#|csharp)(?:$|[\s)/,;])', req_lower):
+                ts_candidate = "C# / ASP.NET Core"
+            elif re.search(r'\bphp\b', req_lower):
+                ts_candidate = "PHP"
+            elif re.search(r'\b(vue\.?js|vuejs|vue)\b', req_lower):
+                ts_candidate = "Vue.js"
+            elif re.search(r'\b(sveltekit|svelte)\b', req_lower):
+                ts_candidate = "Svelte"
+            elif (
+                re.search(r'\bgolang\b|\bgo\s+language\b', req_lower)
+                or re.search(r'(?:^|[\s\'"`(])[\w./-]+\.go\b', req_lower)
+                or any(f.lower().endswith('.go') for f in all_files_list)
+            ):
                 ts_candidate = "Go (Golang)"
             elif re.search(r'\brust\b', req_lower):
                 ts_candidate = "Rust"
@@ -115,7 +156,7 @@ class PromptTemplates:
                 context_info.append("ALREADY GENERATED SIGNATURES & STRUCTURE:\n" + "\n\n".join(sig_lines))
 
         extra_rules = []
-        if "Dart" in tech_stack or "Flutter" in tech_stack or module_name.endswith('.dart'):
+        if "Dart" in tech_stack or "Flutter" in tech_stack or mod_lower.endswith('.dart'):
             extra_rules.append(
                 "CRITICAL FLUTTER / DART ENGINEERING RULES (MANDATORY):\n"
                 "1. NO CROSS-FILE PRIVATE ACCESS: In Dart, leading underscore '_' makes members library-private. "
@@ -130,7 +171,55 @@ class PromptTemplates:
                 "5. NULL-SAFETY ON MAPS/RECORDS: Map lookups return nullable `T?`. Always use null-coalescing `??` or null check (e.g. `_hasMoved[player]?.kingSide ?? false`).\n"
                 "6. ASSET SAFETY: Use Flutter built-in Material/Cupertino Icons (e.g. `Icons.sports_esports`, `Icons.casino`) or custom painter shapes rather than assuming non-existent PNG asset files."
             )
-        elif "Python" in tech_stack or "Django" in tech_stack or module_name.endswith('.py'):
+        elif mod_lower.endswith('.java') or "Java" in tech_stack:
+            extra_rules.append(
+                "CRITICAL JAVA / SPRING BOOT RULES (MANDATORY):\n"
+                "1. PACKAGE & CLASS MATCH: The public class name must match the filename and declare the exact package matching its directory path.\n"
+                "2. JAKARTA IMPORTS: Use `jakarta.*` (not legacy `javax.*`) for Spring Boot 3.x annotations and persistence.\n"
+                "3. CONSISTENT SIGNATURES: Public method signatures, DTOs, and repository interfaces must align with sibling files."
+            )
+        elif mod_lower.endswith(('.kt', '.kts')) or "Kotlin" in tech_stack:
+            extra_rules.append(
+                "CRITICAL KOTLIN / ANDROID RULES (MANDATORY):\n"
+                "1. PACKAGE & IMPORTS: Match package declarations to directory structure and import Compose/Material3 symbols cleanly.\n"
+                "2. NULL SAFETY & COMPOSABLES: Handle nullable types safely with `?.`/`?:` and keep `@Composable` functions stateless where possible."
+            )
+        elif mod_lower.endswith('.swift') or "Swift" in tech_stack:
+            extra_rules.append(
+                "CRITICAL SWIFT / SWIFTUI RULES (MANDATORY):\n"
+                "1. ACCESS CONTROL: Mark shared types and initializers `public` or `internal` consistently across files.\n"
+                "2. SWIFTUI STATE: Use `@State`, `@StateObject`, `@ObservedObject`, or `@Observable` properly and avoid force-unwrapping optionals (`!`)."
+            )
+        elif mod_lower.endswith('.php') or "PHP" in tech_stack:
+            extra_rules.append(
+                "CRITICAL PHP / LARAVEL RULES (MANDATORY):\n"
+                "1. PHP TAG & PSR-4: Start every PHP file with `<?php`, match PSR-4 namespace and class name to the file path.\n"
+                "2. SECURITY: Use parameterized queries (PDO prepared statements or Eloquent) and escape HTML output."
+            )
+        elif mod_lower.endswith(('.cs', '.csproj', '.cshtml', '.razor')) or "ASP.NET" in tech_stack or "C#" in tech_stack:
+            extra_rules.append(
+                "CRITICAL C# / ASP.NET CORE RULES (MANDATORY):\n"
+                "1. NAMESPACES & USINGS: Declare consistent namespaces and include all required `using` directives.\n"
+                "2. ASYNC & DI: Use `async`/`await` for I/O and inject services via constructors registered in `Program.cs`."
+            )
+        elif mod_lower.endswith(('.rb', '.erb', '.rake', '.ru')) or "Ruby" in tech_stack or "Rails" in tech_stack:
+            extra_rules.append(
+                "CRITICAL RUBY / RAILS RULES (MANDATORY):\n"
+                "1. CONVENTIONS: Match class/module names to snake_case filenames (e.g. `HomeController` in `home_controller.rb`).\n"
+                "2. STRONG PARAMS: Use `params.require(...).permit(...)` in Rails controllers and keep public/private method visibility clear."
+            )
+        elif mod_lower.endswith('.vue') or "Vue" in tech_stack:
+            extra_rules.append(
+                "CRITICAL VUE.JS RULES (MANDATORY):\n"
+                "1. SFC STRUCTURE: Use valid `<template>`, `<script setup>`, and optional `<style scoped>` blocks.\n"
+                "2. PROPS & EMITS: Declare `defineProps` and `defineEmits` matching parent component bindings."
+            )
+        elif mod_lower.endswith('.svelte') or "Svelte" in tech_stack:
+            extra_rules.append(
+                "CRITICAL SVELTE RULES (MANDATORY):\n"
+                "1. COMPONENT SYNTAX: Keep `<script>` at the top, export props with `export let`, and ensure relative imports match existing files."
+            )
+        elif "Python" in tech_stack or "Django" in tech_stack or mod_lower.endswith('.py'):
             extra_rules.append(
                 "CRITICAL PYTHON / DJANGO PERFORMANCE & N+1 QUERY RULES (MANDATORY):\n"
                 "1. ZERO N+1 QUERIES: When querying models that have ForeignKey or OneToOne relationships, ALWAYS chain `.select_related('<foreign_key>')`.\n"
@@ -139,7 +228,7 @@ class PromptTemplates:
                 "4. DATABASE AGGREGATION: Use `.annotate(count=Count('<related>'))` instead of iterating and calling `.count()` or `len()`.\n"
                 "5. INDEXING: Add `db_index=True` on fields frequently used in `.filter()` or `order_by`."
             )
-        elif "JavaScript" in tech_stack or "TypeScript" in tech_stack or module_name.endswith(('.js', '.jsx', '.ts', '.tsx')):
+        elif "JavaScript" in tech_stack or "TypeScript" in tech_stack or mod_lower.endswith(('.js', '.jsx', '.ts', '.tsx')):
             extra_rules.append(
                 "CRITICAL JAVASCRIPT / TYPESCRIPT RULES (MANDATORY):\n"
                 "1. EXPORTS & IMPORTS: Export every component, interface, and utility referenced across files. Ensure imported relative paths match existing files.\n"

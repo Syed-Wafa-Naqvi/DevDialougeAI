@@ -69,6 +69,145 @@ class CodeBuilder:
         return lines
 
     @classmethod
+    def _extract_java_signatures(cls, content: str) -> list:
+        lines = []
+        pkg = re.search(r'^\s*package\s+([\w.]+)\s*;', content, re.MULTILINE)
+        if pkg:
+            lines.append(f"package {pkg.group(1)};")
+        for m in re.finditer(
+            r'^\s*(?:public\s+)?(?:(?:abstract|final|static)\s+)*(class|interface|enum|record)\s+([A-Za-z0-9_]+)(?:[^{;]*)\{',
+            content,
+            re.MULTILINE,
+        ):
+            lines.append(f"{m.group(1)} {m.group(2)}")
+        for m in re.finditer(
+            r'^\s*public\s+(?:(?:static|final|synchronized|abstract|default)\s+)*(?:<[^>]+>\s+)?([A-Za-z0-9_<>\[\],.?]+)\s+([A-Za-z0-9_]+)\s*\(([^)]*)\)',
+            content,
+            re.MULTILINE,
+        ):
+            lines.append(f"  public {m.group(1)} {m.group(2)}({m.group(3).strip()})")
+        return lines
+
+    @classmethod
+    def _extract_kotlin_signatures(cls, content: str) -> list:
+        lines = []
+        pkg = re.search(r'^\s*package\s+([\w.]+)', content, re.MULTILINE)
+        if pkg:
+            lines.append(f"package {pkg.group(1)}")
+        for m in re.finditer(
+            r'^\s*(?:(?:public|internal|open|abstract|data|sealed|enum|annotation|value)\s+)*(class|interface|object)\s+([A-Za-z0-9_]+)',
+            content,
+            re.MULTILINE,
+        ):
+            lines.append(f"{m.group(1)} {m.group(2)}")
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(('private ', 'protected ')):
+                continue
+            m = re.match(
+                r'^(?:(?:public|internal|open|override|suspend|inline|operator|infix)\s+)*fun\s+(?:<[^>]+>\s+)?((?:[A-Za-z0-9_<>?]+\.)?[A-Za-z0-9_]+)\s*\(([^)]*)\)(?:\s*:\s*([A-Za-z0-9_<>?.,\s]+?))?(?:\s*\{|\s*=|\s*$)',
+                stripped,
+            )
+            if m:
+                ret = f": {m.group(3).strip()}" if m.group(3) else ""
+                lines.append(f"  fun {m.group(1)}({m.group(2).strip()}){ret}")
+        return lines
+
+    @classmethod
+    def _extract_swift_signatures(cls, content: str) -> list:
+        lines = []
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(('private ', 'fileprivate ')):
+                continue
+            tm = re.match(
+                r'^(?:(?:public|open|internal|final)\s+)*(class|struct|protocol|enum|actor)\s+([A-Za-z0-9_]+)',
+                stripped,
+            )
+            if tm:
+                lines.append(f"{tm.group(1)} {tm.group(2)}")
+                continue
+            fm = re.match(
+                r'^(?:(?:public|open|internal|static|class|mutating|override)\s+)*func\s+([A-Za-z0-9_]+)\s*(?:<[^>]+>)?\s*\(([^)]*)\)(?:\s*(?:async\s*)?(?:throws\s*)?(?:->\s*([A-Za-z0-9_<>?\[\].,\s]+?))?)?(?:\s*\{|\s*$)',
+                stripped,
+            )
+            if fm:
+                ret = f" -> {fm.group(3).strip()}" if fm.group(3) else ""
+                lines.append(f"  func {fm.group(1)}({fm.group(2).strip()}){ret}")
+        return lines
+
+    @classmethod
+    def _extract_csharp_signatures(cls, content: str) -> list:
+        lines = []
+        ns = re.search(r'^\s*namespace\s+([\w.]+)', content, re.MULTILINE)
+        if ns:
+            lines.append(f"namespace {ns.group(1)}")
+        for m in re.finditer(
+            r'^\s*(?:public\s+)?(?:(?:static|abstract|sealed|partial)\s+)*(class|interface|struct|record|enum)\s+([A-Za-z0-9_]+)',
+            content,
+            re.MULTILINE,
+        ):
+            lines.append(f"{m.group(1)} {m.group(2)}")
+        for m in re.finditer(
+            r'^\s*public\s+(?:(?:static|virtual|override|abstract|async|sealed|new)\s+)*([A-Za-z0-9_<>\[\],.?]+)\s+([A-Za-z0-9_]+)\s*(?:<[^>]+>)?\s*\(([^)]*)\)',
+            content,
+            re.MULTILINE,
+        ):
+            lines.append(f"  public {m.group(1)} {m.group(2)}({m.group(3).strip()})")
+        return lines
+
+    @classmethod
+    def _extract_php_signatures(cls, content: str) -> list:
+        lines = []
+        ns = re.search(r'^\s*namespace\s+([\w\\]+)\s*;', content, re.MULTILINE)
+        if ns:
+            lines.append(f"namespace {ns.group(1)};")
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(('private ', 'protected ')):
+                continue
+            cm = re.match(
+                r'^(?:(?:abstract|final|readonly)\s+)*(class|interface|trait|enum)\s+([A-Za-z0-9_]+)',
+                stripped,
+            )
+            if cm:
+                lines.append(f"{cm.group(1)} {cm.group(2)}")
+                continue
+            fm = re.match(
+                r'^(?:public\s+)?(?:static\s+)?function\s+&?\s*([A-Za-z0-9_]+)\s*\(([^)]*)\)(?:\s*:\s*([?A-Za-z0-9_\\|]+))?',
+                stripped,
+            )
+            if fm:
+                ret = f": {fm.group(3)}" if fm.group(3) else ""
+                lines.append(f"  function {fm.group(1)}({fm.group(2).strip()}){ret}")
+        return lines
+
+    @classmethod
+    def _extract_ruby_signatures(cls, content: str) -> list:
+        lines = []
+        is_private = False
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped in ('private', 'protected'):
+                is_private = True
+                continue
+            if stripped == 'public':
+                is_private = False
+                continue
+            cm = re.match(r'^(class|module)\s+([A-Za-z0-9_:]+)(?:\s*<\s*([A-Za-z0-9_:]+))?', stripped)
+            if cm:
+                is_private = False
+                base = f" < {cm.group(3)}" if cm.group(3) else ""
+                lines.append(f"{cm.group(1)} {cm.group(2)}{base}")
+                continue
+            if not is_private:
+                dm = re.match(r'^def\s+((?:self\.)?[A-Za-z0-9_]+[?!=]?)(?:\s*\(([^)]*)\))?', stripped)
+                if dm:
+                    params = f"({dm.group(2).strip()})" if dm.group(2) is not None else ""
+                    lines.append(f"  def {dm.group(1)}{params}")
+        return lines
+
+    @classmethod
     def extract_signatures(cls, files_dict: dict) -> dict:
         """Extracts top signatures (classes, defs, exports, enums, constructors) from generated files for cross-file alignment."""
         sigs = {}
@@ -76,11 +215,30 @@ class CodeBuilder:
             if not content:
                 continue
 
-            if path.endswith('.dart'):
+            lower_path = path.lower()
+            if lower_path.endswith('.dart'):
                 sig_lines = cls._extract_dart_signatures(content)
                 sigs[path] = "\n".join(sig_lines[:30]) if sig_lines else content[:400]
-            elif path.endswith('.py'):
+            elif lower_path.endswith('.py'):
                 sig_lines = cls._extract_python_signatures(content)
+                sigs[path] = "\n".join(sig_lines[:30]) if sig_lines else content[:400]
+            elif lower_path.endswith('.java'):
+                sig_lines = cls._extract_java_signatures(content)
+                sigs[path] = "\n".join(sig_lines[:30]) if sig_lines else content[:400]
+            elif lower_path.endswith(('.kt', '.kts')):
+                sig_lines = cls._extract_kotlin_signatures(content)
+                sigs[path] = "\n".join(sig_lines[:30]) if sig_lines else content[:400]
+            elif lower_path.endswith('.swift'):
+                sig_lines = cls._extract_swift_signatures(content)
+                sigs[path] = "\n".join(sig_lines[:30]) if sig_lines else content[:400]
+            elif lower_path.endswith('.cs'):
+                sig_lines = cls._extract_csharp_signatures(content)
+                sigs[path] = "\n".join(sig_lines[:30]) if sig_lines else content[:400]
+            elif lower_path.endswith('.php'):
+                sig_lines = cls._extract_php_signatures(content)
+                sigs[path] = "\n".join(sig_lines[:30]) if sig_lines else content[:400]
+            elif lower_path.endswith('.rb'):
+                sig_lines = cls._extract_ruby_signatures(content)
                 sigs[path] = "\n".join(sig_lines[:30]) if sig_lines else content[:400]
             else:
                 sig_lines = []
