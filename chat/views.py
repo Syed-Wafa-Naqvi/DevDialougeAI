@@ -137,7 +137,6 @@ def features_view(request):
     return render(request, 'features.html')
 
 def pricing_view(request):
-    undefined_name_bug
     return render(request, 'pricing.html')
 
 def about_view(request):
