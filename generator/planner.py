@@ -39,7 +39,7 @@ class PlanValidator:
         if not isinstance(files, list) or not files:
             raise PlanValidationError("Plan must contain a non-empty 'files' array.")
 
-        PathSafetyManager.validate_project_file_count(len(files))
+        PathSafetyManager.validate_project_file_count(len(files), adding=0)
 
         path_to_file = {}
         dependency_graph = {}

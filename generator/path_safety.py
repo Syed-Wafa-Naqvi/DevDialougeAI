@@ -11,23 +11,45 @@ class PathSafetyManager:
         'py', 'pyi',
         # JavaScript, TypeScript & Web
         'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'html', 'htm', 'css', 'scss', 'sass', 'vue', 'svelte',
-        # Mobile & Multiplatform (Flutter / Dart / Swift / Kotlin)
-        'dart', 'swift', 'kt', 'kts',
-        # Systems & Backend (Go, Rust, Java, C, C++, C#)
-        'go', 'mod', 'sum', 'rs', 'java', 'scala', 'c', 'cpp', 'cc', 'cxx', 'h', 'hpp', 'hxx', 'cs',
+        # Templates
+        'ejs', 'hbs', 'pug', 'twig', 'jinja', 'jinja2', 'astro', 'tmpl',
+        # Mobile & Multiplatform (Flutter / Dart / Swift / Kotlin / Apple / Android)
+        'dart', 'swift', 'kt', 'kts', 'plist', 'storyboard', 'xib', 'pbxproj', 'entitlements', 'xcconfig', 'pro',
+        # Systems & Backend (Go, Rust, Java, C, C++, C#, .NET)
+        'go', 'mod', 'sum', 'rs', 'java', 'scala', 'c', 'cpp', 'cc', 'cxx', 'h', 'hpp', 'hxx',
+        'cs', 'csproj', 'sln', 'props', 'cshtml', 'razor', 'resx',
         # Scripting & Web (PHP, Ruby)
-        'php', 'rb',
+        'php', 'rb', 'erb', 'rake', 'ru',
         # Shell & Runners
         'sh', 'bash', 'zsh', 'bat', 'cmd', 'ps1',
-        # Config, Manifests, Database & Docs
+        # Schemas, APIs, Data, Vector & Config
+        'prisma', 'graphql', 'proto', 'csv', 'svg',
         'json', 'jsonc', 'md', 'txt', 'yml', 'yaml', 'toml', 'cfg', 'ini', 'sql',
-        'xml', 'gradle', 'properties', 'env.example', 'gitignore', 'dockerfile', 'lock'
+        'xml', 'gradle', 'properties', 'env.example', 'gitignore', 'dockerfile', 'lock',
     }
 
-    ALLOWED_SPECIAL_FILES = {'dockerfile', 'gitignore', 'gitkeep', 'env.example', 'makefile', 'procfile', 'gemfile', 'license', 'cname'}
+    ALLOWED_SPECIAL_FILES = {
+        'dockerfile', 'makefile', 'procfile', 'gemfile', 'license', 'cname',
+        'artisan', 'gradlew', 'mvnw', 'rakefile', 'podfile',
+    }
 
-    MAX_FILES_PER_PROJECT = 60
+    # Exact dotfiles allowed ONLY as a file name, NEVER as a folder name
+    ALLOWED_DOTFILES = {
+        '.gitignore', '.gitkeep', '.env.example',
+        '.htaccess', '.editorconfig', '.dockerignore', '.eslintrc.json',
+        '.prettierrc', '.babelrc', '.browserslistrc', '.metadata',
+    }
+
+    MAX_FILES_PER_PROJECT = 100
     MAX_FILE_SIZE_BYTES = 200 * 1024  # 200 KB
+
+    @classmethod
+    def get_max_files_per_project(cls) -> int:
+        try:
+            from django.conf import settings
+            return int(getattr(settings, 'MAX_FILES_PER_PROJECT', cls.MAX_FILES_PER_PROJECT))
+        except Exception:
+            return cls.MAX_FILES_PER_PROJECT
 
     @classmethod
     def validate_path(cls, path_str: str) -> str:
@@ -53,15 +75,22 @@ class PathSafetyManager:
         if normalized.startswith('../') or '/../' in normalized or normalized == '..':
             raise PathSafetyError(f"Path traversal ('..') is prohibited: '{path_str}'")
 
-        # Check hidden files / system directories
+        # Check hidden folders: dotfiles are NEVER allowed as folder names
         parts = normalized.split('/')
-        for part in parts:
-            if part.startswith('.') and part.lower().lstrip('.') not in cls.ALLOWED_SPECIAL_FILES:
-                raise PathSafetyError(f"Hidden system paths or dotfiles are prohibited: '{path_str}'")
+        for folder in parts[:-1]:
+            if folder.startswith('.'):
+                raise PathSafetyError(f"Hidden system paths or dot-folders are prohibited: '{path_str}'")
 
-        # Check file extension or special file
         basename = parts[-1].lower()
-        if basename in cls.ALLOWED_SPECIAL_FILES or basename.lstrip('.') in cls.ALLOWED_SPECIAL_FILES:
+
+        # Check dotfiles (allowed only as exact file names in ALLOWED_DOTFILES)
+        if basename.startswith('.'):
+            if basename in cls.ALLOWED_DOTFILES:
+                return normalized
+            raise PathSafetyError(f"Hidden system paths or dotfiles are prohibited: '{path_str}'")
+
+        # Check exact special file names (no leading dot)
+        if basename in cls.ALLOWED_SPECIAL_FILES:
             return normalized
 
         ext = basename.split('.')[-1] if '.' in basename else ''
@@ -84,9 +113,15 @@ class PathSafetyManager:
             )
 
     @classmethod
-    def validate_project_file_count(cls, current_file_count: int):
-        """Validates maximum file count per project."""
-        if current_file_count >= cls.MAX_FILES_PER_PROJECT:
+    def validate_project_file_count(cls, current_file_count: int, adding: int = 1):
+        """
+        Validates maximum file count per project.
+        When adding=1 (default, used before adding a new file), rejects when
+        current_file_count >= max_files. When adding=0 (used for validating a
+        complete plan's file list), rejects only when current_file_count > max_files.
+        """
+        max_files = cls.get_max_files_per_project()
+        if current_file_count + adding > max_files:
             raise PathSafetyError(
-                f"Project file count limit reached ({cls.MAX_FILES_PER_PROJECT} max files allowed)."
+                f"Project file count limit reached ({max_files} max files allowed)."
             )

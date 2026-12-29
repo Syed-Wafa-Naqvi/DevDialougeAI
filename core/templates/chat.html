@@ -1187,7 +1187,7 @@
         if (!filename) return 'text';
         const ext = filename.split('.').pop().toLowerCase();
         if (ext === 'pdf') return 'pdf';
-        if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tiff', 'svg'].includes(ext)) return 'image';
+        if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tiff'].includes(ext)) return 'image';
         if (['docx', 'doc'].includes(ext)) return 'word';
         if (['pptx', 'ppt'].includes(ext)) return 'powerpoint';
         if (['xlsx', 'xls', 'csv'].includes(ext)) return 'excel';

@@ -45,7 +45,7 @@ class Phase1ProtocolAndWorkspaceTestCase(TestCase):
             PathSafetyManager.validate_file_content(oversized)
 
         with self.assertRaises(PathSafetyError):
-            PathSafetyManager.validate_project_file_count(60)
+            PathSafetyManager.validate_project_file_count(PathSafetyManager.get_max_files_per_project())
 
     def test_edit_protocol_json_strip_fences(self):
         raw_json = "```json\n{\"summary\": \"Created models\", \"operations\": []}\n```"
@@ -1629,6 +1629,102 @@ class TreeSitterSyntaxCheckerTestCase(TestCase):
         self.assertIn('not checked', res['unchecked_languages']['ruby'])
         self.assertIn('app.rb', res['unchecked_files'])
         self.assertNotIn('app.rb', res['checked_files'])
+
+
+class Issue27PathSafetyAndLimitsTestCase(TestCase):
+    """Tests for Issue #27: framework extensions, special files, dotfiles, blocked paths, and MAX_FILES_PER_PROJECT."""
+
+    def test_allowed_framework_extensions_special_files_and_dotfiles(self):
+        allowed_paths = [
+            # .NET / C#
+            'MyApp.csproj', 'MyApp.sln', 'Directory.Build.props',
+            'Views/Home/Index.cshtml', 'Components/Counter.razor', 'Resources/Strings.resx',
+            # Ruby
+            'app/views/home/index.erb', 'lib/tasks/db.rake', 'config.ru',
+            # Templates
+            'views/index.ejs', 'views/home.hbs', 'views/layout.pug',
+            'templates/base.twig', 'templates/mail.jinja', 'templates/page.jinja2',
+            'src/pages/index.astro', 'templates/email.tmpl',
+            # Apple / Xcode / Android ProGuard
+            'ios/Runner/Info.plist', 'ios/Runner/Main.storyboard', 'ios/Runner/Launch.xib',
+            'ios/Runner.xcodeproj/project.pbxproj', 'ios/Runner/Runner.entitlements',
+            'ios/Flutter/Release.xcconfig', 'android/app/proguard-rules.pro',
+            # Schemas / APIs / Data / SVG
+            'prisma/schema.prisma', 'schema/api.graphql', 'proto/service.proto',
+            'data/seed.csv', 'assets/logo.svg',
+            # Special file names
+            'artisan', 'gradlew', 'mvnw', 'Rakefile', 'ios/Podfile',
+            # Allowed dotfiles (as file names)
+            'public/.htaccess', '.editorconfig', '.dockerignore', '.eslintrc.json',
+            '.prettierrc', '.babelrc', '.browserslistrc', '.metadata',
+            'assets/images/.gitkeep', '.gitignore', '.env.example',
+        ]
+        for p in allowed_paths:
+            self.assertEqual(PathSafetyManager.validate_path(p), p, f"Expected allowed path: {p}")
+
+    def test_blocked_paths_extensions_and_dot_folders(self):
+        blocked_paths = [
+            '.env',
+            'config/.env',
+            '.git/config',
+            '.github/workflows/ci.yml',
+            '.ssh/id_rsa',
+            'certs/server.pem',
+            'certs/private.key',
+            'libs/app.jar',
+            '/etc/passwd',
+            'C:\\Windows\\System32\\cmd.exe',
+            '../outside.py',
+            'app/../../secret.py',
+            # Allowed dotfiles MUST be rejected when used as folder names
+            '.htaccess/evil.py',
+            '.metadata/secret.txt',
+            '.editorconfig/app.py',
+            '.gitkeep/foo.py',
+        ]
+        for p in blocked_paths:
+            with self.assertRaises(PathSafetyError, msg=f"Expected blocked path: {p}"):
+                PathSafetyManager.validate_path(p)
+
+    def test_max_files_per_project_planner_and_protocol_limits(self):
+        from django.conf import settings
+        self.assertEqual(settings.MAX_FILES_PER_PROJECT, 100)
+        self.assertEqual(PathSafetyManager.get_max_files_per_project(), 100)
+
+        with override_settings(MAX_FILES_PER_PROJECT=5):
+            # 1. Planner accepts exactly max (5) files
+            plan_exact = {
+                'project_name': 'exact_limit_app',
+                'tech_stack': 'Python',
+                'files': [
+                    {'path': f'app/f{i}.py', 'role': f'File {i}', 'dependencies': [], 'exports': []}
+                    for i in range(5)
+                ],
+            }
+            validated = PlanValidator.validate_and_sort_plan(plan_exact)
+            self.assertEqual(len(validated['generation_order']), 5)
+
+            # 2. Planner rejects max + 1 (6) files
+            plan_over = {
+                'project_name': 'over_limit_app',
+                'tech_stack': 'Python',
+                'files': [
+                    {'path': f'app/f{i}.py', 'role': f'File {i}', 'dependencies': [], 'exports': []}
+                    for i in range(6)
+                ],
+            }
+            with self.assertRaises(PathSafetyError):
+                PlanValidator.validate_and_sort_plan(plan_over)
+
+            # 3. EditProtocolEngine still blocks creating a 6th file when 5 already exist
+            existing = {f'app/f{i}.py': 'x = 1\n' for i in range(5)}
+            payload = {
+                'operations': [
+                    {'op': 'create_file', 'path': 'app/f5.py', 'content': 'x = 2\n'}
+                ]
+            }
+            with self.assertRaises(ProtocolValidationError):
+                EditProtocolEngine.validate_operations(payload, existing)
 
 
 
