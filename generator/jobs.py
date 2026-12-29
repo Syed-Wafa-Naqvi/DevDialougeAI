@@ -251,6 +251,7 @@ class JobExecutionEngine:
         from exporter.harness_agent import AIHarnessPackager
         from exporter.archiver import ZipArchiver
         project_name = ZipArchiver.get_project_name(session)
+        had_user_readme = 'README.md' in generated_files
         harness_files = AIHarnessPackager.generate_harness(session, generated_files, project_name)
         for hpath, hcontent in harness_files.items():
             if hpath not in generated_files:
@@ -314,6 +315,24 @@ class JobExecutionEngine:
                     pf.create_new_version(r_content, source='repair')
             else:
                 ProjectFile.objects.create(session=session, path=r_path, content=r_content, status='verified', current_version=1)
+
+        # Rewrite harness-generated README.md from the final verification result so it matches chat
+        if not had_user_readme:
+            final_files = dict(repair_res['files'])
+            final_stack = 'subprojects' if AIHarnessPackager._detect_subprojects(final_files) else AIHarnessPackager.detect_stack(final_files)
+            final_readme = AIHarnessPackager._build_turnkey_readme(
+                display_title=project_name.replace('_', ' '),
+                all_files=final_files,
+                stack=final_stack,
+                verification_summary=repair_res['honest_message'],
+                has_errors=(repair_res['status'] == 'needs_attention'),
+            )
+            readme_pf = session.project_files.filter(path='README.md').first()
+            if readme_pf:
+                if readme_pf.content != final_readme:
+                    readme_pf.create_new_version(final_readme, source='repair')
+            else:
+                ProjectFile.objects.create(session=session, path='README.md', content=final_readme, status='verified', current_version=1)
 
         final_status = repair_res['status']
         if final_status in ('verified', 'verified_with_warnings'):

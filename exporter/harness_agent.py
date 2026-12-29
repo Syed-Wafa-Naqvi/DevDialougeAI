@@ -95,16 +95,24 @@ class AIHarnessPackager:
 
         # Retrieve latest honest verification summary from session jobs if available
         verification_summary = None
+        has_errors = False
         if session is not None and hasattr(session, 'jobs'):
             try:
                 latest_job = session.jobs.filter(status='succeeded').order_by('-created_at').first()
                 if latest_job and latest_job.result_summary and 'Checked with a compiler/analyzer' in latest_job.result_summary:
                     verification_summary = latest_job.result_summary
+                has_errors = getattr(session, 'status', '') == 'needs_attention'
             except Exception:
                 pass
 
         # Ensure fallback coverage if AI was unavailable or omitted essential runner files
-        cls._apply_fallback_harness(existing_files, new_files, project_name, verification_summary=verification_summary)
+        cls._apply_fallback_harness(
+            existing_files,
+            new_files,
+            project_name,
+            verification_summary=verification_summary,
+            has_errors=has_errors,
+        )
 
         # Sanity check: Ensure manifests match the actual languages present
         has_py_files = any(p.endswith('.py') for p in existing_files)
@@ -419,9 +427,10 @@ class AIHarnessPackager:
         return f"python {entry}", f"python {entry}", entry
 
     @classmethod
-    def _find_node_script(cls, all_files: dict) -> str:
+    def _find_node_script(cls, all_files: dict, prefix: str = '') -> str:
         """Returns 'npm start' if scripts.start exists, otherwise 'npm run dev' if scripts.dev exists."""
-        pkg_raw = all_files.get('package.json', '')
+        pkg_path = f"{prefix.rstrip('/')}/package.json" if prefix else 'package.json'
+        pkg_raw = all_files.get(pkg_path, '')
         if pkg_raw:
             try:
                 pkg = json.loads(pkg_raw)
@@ -434,6 +443,84 @@ class AIHarnessPackager:
             except Exception:
                 pass
         return 'npm start'
+
+    @classmethod
+    def _find_cmake_target(cls, all_files: dict) -> str:
+        cmake_raw = all_files.get('CMakeLists.txt', '')
+        if cmake_raw:
+            m = re.search(r'add_executable\s*\(\s*([A-Za-z0-9_\-]+)', cmake_raw)
+            if m:
+                return m.group(1)
+        return 'app'
+
+    @classmethod
+    def _detect_subprojects(cls, all_files: dict) -> list:
+        """
+        Detects subfolder-based services (e.g. frontend/package.json + backend/server.js
+        or backend/manage.py) when no root manifest/entry exists.
+        Returns list of dicts: {'dir': str, 'kind': 'node'|'django'|'python', 'cmd_unix': str, 'cmd_win': str}.
+        """
+        has_root_manifest = any(
+            k in all_files
+            for k in ('package.json', 'manage.py', 'pubspec.yaml', 'pom.xml', 'composer.json', 'Gemfile', 'Cargo.toml', 'go.mod')
+        )
+        if has_root_manifest:
+            return []
+
+        # Group files by top-level directory
+        dir_files = {}
+        for path, content in all_files.items():
+            if '/' in path:
+                top_dir, rel = path.split('/', 1)
+                dir_files.setdefault(top_dir, {})[rel] = content
+
+        services = []
+        for top_dir in sorted(dir_files.keys()):
+            sub = dir_files[top_dir]
+            if 'manage.py' in sub:
+                services.append({
+                    'dir': top_dir,
+                    'kind': 'django',
+                    'install_unix': 'pip install -r requirements.txt' if 'requirements.txt' in sub else 'true',
+                    'cmd_unix': 'python manage.py migrate && python manage.py runserver 127.0.0.1:8000',
+                    'cmd_win': 'python manage.py migrate && python manage.py runserver 127.0.0.1:8000',
+                    'has_reqs': 'requirements.txt' in sub,
+                })
+            elif 'package.json' in sub:
+                node_cmd = cls._find_node_script(all_files, prefix=top_dir)
+                services.append({
+                    'dir': top_dir,
+                    'kind': 'node',
+                    'install_unix': 'npm install',
+                    'cmd_unix': node_cmd,
+                    'cmd_win': node_cmd,
+                })
+            elif any(f in sub for f in ('server.js', 'index.js', 'app.js')):
+                entry_js = next(f for f in ('server.js', 'index.js', 'app.js') if f in sub)
+                services.append({
+                    'dir': top_dir,
+                    'kind': 'node_plain',
+                    'install_unix': 'npm install' if 'package.json' in sub else 'true',
+                    'cmd_unix': f'node {entry_js}',
+                    'cmd_win': f'node {entry_js}',
+                })
+            elif any(f in sub for f in ('app.py', 'main.py', 'server.py')) or 'requirements.txt' in sub:
+                run_u, run_w, _ = cls._find_python_entry(sub)
+                services.append({
+                    'dir': top_dir,
+                    'kind': 'python',
+                    'install_unix': 'pip install -r requirements.txt' if 'requirements.txt' in sub else 'true',
+                    'cmd_unix': run_u,
+                    'cmd_win': run_w,
+                    'has_reqs': 'requirements.txt' in sub,
+                })
+
+        # Trigger subfolder mode when there are 2+ services OR 1 subfolder with package.json/manage.py
+        if len(services) >= 2:
+            return services
+        if len(services) == 1 and services[0]['kind'] in ('node', 'django'):
+            return services
+        return []
 
     @classmethod
     def _find_java_main_class(cls, all_files: dict) -> str:
@@ -449,17 +536,99 @@ class AIHarnessPackager:
         return 'Main'
 
     @classmethod
-    def _apply_fallback_harness(cls, existing_files: dict, new_files: dict, project_name: str, verification_summary: str = None):
+    def _apply_fallback_harness(cls, existing_files: dict, new_files: dict, project_name: str, verification_summary: str = None, has_errors: bool = False):
         """
         Guarantees that every downloaded project has stack-appropriate runners,
         .gitignore, and README without ever overwriting generated project files.
         """
         all_files = {**existing_files, **new_files}
         display_title = project_name.replace('_', ' ')
-        stack = cls.detect_stack(all_files)
+        subprojects = cls._detect_subprojects(all_files)
+        stack = 'subprojects' if subprojects else cls.detect_stack(all_files)
+
+        # Subfolder / multi-service project (e.g. frontend/package.json + backend/server.js or backend/manage.py)
+        if stack == 'subprojects':
+            needs_node = any(s['kind'] in ('node', 'node_plain') for s in subprojects)
+            needs_python = any(s['kind'] in ('django', 'python') for s in subprojects)
+            if "run.sh" not in all_files:
+                sh_lines = [
+                    "#!/usr/bin/env bash",
+                    "set -e",
+                    f"echo 'Starting Multi-Folder Project: {display_title}...'",
+                ]
+                if needs_node:
+                    sh_lines += [
+                        "if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then",
+                        "    echo '[ERROR] Node.js and npm are required. Install from https://nodejs.org/'",
+                        "    exit 1",
+                        "fi",
+                    ]
+                if needs_python:
+                    sh_lines += [
+                        "if ! command -v python3 >/dev/null 2>&1 && ! command -v python >/dev/null 2>&1; then",
+                        "    echo '[ERROR] Python 3 is required. Install from https://www.python.org/downloads/'",
+                        "    exit 1",
+                        "fi",
+                    ]
+                sh_lines += [
+                    "PIDS=()",
+                    "cleanup() { for pid in \"${PIDS[@]}\"; do kill \"$pid\" 2>/dev/null || true; done; }",
+                    "trap cleanup EXIT",
+                ]
+                for idx, svc in enumerate(subprojects):
+                    sdir = svc['dir']
+                    is_last = (idx == len(subprojects) - 1)
+                    if svc['kind'] == 'node':
+                        body = f"cd \"{sdir}\" && npm install && {svc['cmd_unix']}"
+                    elif svc['kind'] == 'node_plain':
+                        body = f"cd \"{sdir}\" && {svc['cmd_unix']}"
+                    else:
+                        py_setup = (
+                            f"cd \"{sdir}\" && "
+                            "([ -d venv ] || python3 -m venv venv || python -m venv venv) && "
+                            "source venv/bin/activate && "
+                            + ("pip install -r requirements.txt && " if svc.get('has_reqs') else "")
+                            + svc['cmd_unix']
+                        )
+                        body = py_setup
+                    if is_last:
+                        sh_lines.append(f"({body})")
+                    else:
+                        sh_lines.append(f"({body}) &")
+                        sh_lines.append("PIDS+=($!)")
+                new_files["run.sh"] = "\n".join(sh_lines) + "\n"
+
+            if "run.bat" not in all_files:
+                bat_lines = [
+                    "@echo off",
+                    f"echo Starting Multi-Folder Project: {display_title}...",
+                ]
+                if needs_node:
+                    bat_lines.append("where npm >nul 2>nul || (echo [ERROR] Node.js/npm not found. Install from https://nodejs.org/ & pause & exit /b 1)")
+                if needs_python:
+                    bat_lines.append("where python >nul 2>nul || (echo [ERROR] Python 3 not found. Install from https://www.python.org/downloads/ & pause & exit /b 1)")
+                for idx, svc in enumerate(subprojects):
+                    sdir = svc['dir']
+                    is_last = (idx == len(subprojects) - 1)
+                    if svc['kind'] == 'node':
+                        cmd = f"cd /d \"%~dp0{sdir}\" && call npm install && call {svc['cmd_win']}"
+                    elif svc['kind'] == 'node_plain':
+                        cmd = f"cd /d \"%~dp0{sdir}\" && {svc['cmd_win']}"
+                    else:
+                        req_part = "pip install -r requirements.txt && " if svc.get('has_reqs') else ""
+                        cmd = f"cd /d \"%~dp0{sdir}\" && (if not exist venv python -m venv venv) && call venv\\Scripts\\activate.bat && {req_part}{svc['cmd_win']}"
+                    if is_last:
+                        bat_lines.append(cmd)
+                    else:
+                        bat_lines.append(f"start \"{sdir}\" cmd /k \"{cmd}\"")
+                bat_lines.append("pause")
+                new_files["run.bat"] = "\n".join(bat_lines) + "\n"
+
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = "node_modules/\nvenv/\n__pycache__/\n*.py[cod]\ndist/\nbuild/\n.env\n*.log\n.DS_Store\n"
 
         # 0. Flutter / Dart (keep existing behaviour)
-        if stack == 'flutter':
+        elif stack == 'flutter':
             clean_proj_name = re.sub(r'[^a-zA-Z0-9_]', '_', project_name.lower()).strip('_') or 'flutter_app'
             if "pubspec.yaml" not in all_files:
                 new_files["pubspec.yaml"] = (
@@ -642,12 +811,12 @@ class AIHarnessPackager:
                     f"echo Starting Laravel Project: {display_title}...\n"
                     "where php >nul 2>nul || (echo [ERROR] PHP not found. Install PHP from https://www.php.net/downloads & pause & exit /b 1)\n"
                     "where composer >nul 2>nul || (echo [ERROR] Composer not found. Install Composer from https://getcomposer.org/download/ & pause & exit /b 1)\n"
+                    "set \"TMP_SKEL=%TEMP%\\laravel_skel_%RANDOM%\"\n"
                     "if not exist artisan (\n"
                     "    echo Creating Laravel skeleton in temp directory...\n"
-                    "    set \"TMP_SKEL=%TEMP%\\laravel_skel_%RANDOM%\"\n"
                     "    call composer create-project laravel/laravel \"%TMP_SKEL%\" --no-interaction --prefer-dist\n"
                     "    robocopy \"%TMP_SKEL%\" \".\" /E /XC /XN /XO >nul\n"
-                    "    rmdir /s /q \"%TMP_SKEL%\"\n"
+                    "    if not \"%TMP_SKEL%\"==\"\" if exist \"%TMP_SKEL%\" rmdir /s /q \"%TMP_SKEL%\"\n"
                     ")\n"
                     "call composer install --no-interaction\n"
                     "if not exist .env if exist .env.example copy .env.example .env\n"
@@ -703,12 +872,12 @@ class AIHarnessPackager:
                     f"echo Starting Rails Project: {display_title}...\n"
                     "where ruby >nul 2>nul || (echo [ERROR] Ruby not found. Install Ruby from https://rubyinstaller.org/ & pause & exit /b 1)\n"
                     "where bundle >nul 2>nul || (echo [ERROR] Bundler not found. Run: gem install bundler & pause & exit /b 1)\n"
+                    "set \"TMP_SKEL=%TEMP%\\rails_skel_%RANDOM%\"\n"
                     "if not exist bin\\rails (\n"
                     "    where rails >nul 2>nul || (echo [ERROR] Rails CLI not found. Run: gem install rails & pause & exit /b 1)\n"
-                    "    set \"TMP_SKEL=%TEMP%\\rails_skel_%RANDOM%\"\n"
                     "    call rails new \"%TMP_SKEL%\" --skip-git --skip-bundle\n"
                     "    robocopy \"%TMP_SKEL%\" \".\" /E /XC /XN /XO >nul\n"
-                    "    rmdir /s /q \"%TMP_SKEL%\"\n"
+                    "    if not \"%TMP_SKEL%\"==\"\" if exist \"%TMP_SKEL%\" rmdir /s /q \"%TMP_SKEL%\"\n"
                     ")\n"
                     "call bundle install\n"
                     "call bundle exec rails db:prepare\n"
@@ -892,9 +1061,13 @@ class AIHarnessPackager:
 
         # 7. Spring / Java (Maven, Gradle, or plain javac + java)
         elif stack == 'spring_java':
-            has_maven = any(p.rsplit('/', 1)[-1].lower() == 'pom.xml' for p in all_files)
+            pom_paths = [p for p in all_files if p.rsplit('/', 1)[-1].lower() == 'pom.xml']
+            has_maven = bool(pom_paths)
+            pom_content = "\n".join(all_files.get(p, '') or '' for p in pom_paths).lower()
+            is_spring_maven = 'spring-boot' in pom_content or 'org.springframework.boot' in pom_content
             has_gradle = any(p.lower().endswith(('build.gradle', 'build.gradle.kts')) for p in all_files)
-            if has_maven:
+            main_class = cls._find_java_main_class(all_files)
+            if has_maven and is_spring_maven:
                 if "run.sh" not in all_files:
                     new_files["run.sh"] = (
                         "#!/usr/bin/env bash\n"
@@ -921,6 +1094,37 @@ class AIHarnessPackager:
                         "    where mvn >nul 2>nul || (echo [ERROR] Maven not found. Install from https://maven.apache.org/ & pause & exit /b 1)\n"
                         "    call mvn spring-boot:run\n"
                         ")\n"
+                        "pause\n"
+                    )
+            elif has_maven:
+                if "run.sh" not in all_files:
+                    new_files["run.sh"] = (
+                        "#!/usr/bin/env bash\n"
+                        "set -e\n"
+                        f"echo 'Compiling and running Maven Java Project: {display_title}...'\n"
+                        "if [ -f \"./mvnw\" ]; then\n"
+                        "    chmod +x ./mvnw\n"
+                        "    ./mvnw compile\n"
+                        "else\n"
+                        "    if ! command -v mvn >/dev/null 2>&1; then\n"
+                        "        echo '[ERROR] Maven (mvn) is not installed. Install Maven from https://maven.apache.org/install.html'\n"
+                        "        exit 1\n"
+                        "    fi\n"
+                        "    mvn compile\n"
+                        "fi\n"
+                        f"java -cp target/classes {main_class}\n"
+                    )
+                if "run.bat" not in all_files:
+                    new_files["run.bat"] = (
+                        "@echo off\n"
+                        f"echo Compiling and running Maven Java Project: {display_title}...\n"
+                        "if exist mvnw.cmd (\n"
+                        "    call mvnw.cmd compile\n"
+                        ") else (\n"
+                        "    where mvn >nul 2>nul || (echo [ERROR] Maven not found. Install from https://maven.apache.org/ & pause & exit /b 1)\n"
+                        "    call mvn compile\n"
+                        ")\n"
+                        f"java -cp target\\classes {main_class}\n"
                         "pause\n"
                     )
             elif has_gradle:
@@ -953,7 +1157,6 @@ class AIHarnessPackager:
                         "pause\n"
                     )
             else:
-                main_class = cls._find_java_main_class(all_files)
                 if "run.sh" not in all_files:
                     new_files["run.sh"] = (
                         "#!/usr/bin/env bash\n"
@@ -973,7 +1176,9 @@ class AIHarnessPackager:
                         f"echo Compiling and running Java Project: {display_title}...\n"
                         "where javac >nul 2>nul || (echo [ERROR] Java JDK not found. Install OpenJDK from https://adoptium.net/ & pause & exit /b 1)\n"
                         "if not exist out mkdir out\n"
-                        "for /r %%f in (*.java) do javac -d out \"%%f\"\n"
+                        "dir /s /b *.java > sources.txt\n"
+                        "javac -d out @sources.txt\n"
+                        "del /q sources.txt\n"
                         f"java -cp out {main_class}\n"
                         "pause\n"
                     )
@@ -1105,18 +1310,27 @@ class AIHarnessPackager:
             is_cpp = any(p.endswith(('.cpp', '.cc', '.cxx', '.hpp', '.hxx')) for p in all_files)
             compiler = 'g++' if is_cpp else 'gcc'
             src_ext = '*.cpp' if is_cpp else '*.c'
+            cmake_target = cls._find_cmake_target(all_files)
             if "run.sh" not in all_files:
                 if has_cmake:
                     new_files["run.sh"] = (
                         "#!/usr/bin/env bash\n"
                         "set -e\n"
-                        f"echo 'Building C/C++ Project with CMake: {display_title}...'\n"
+                        f"echo 'Building and running C/C++ Project with CMake: {display_title}...'\n"
                         "if ! command -v cmake >/dev/null 2>&1; then\n"
                         "    echo '[ERROR] CMake is not installed. Install CMake from https://cmake.org/download/'\n"
                         "    exit 1\n"
                         "fi\n"
                         "cmake -S . -B build\n"
                         "cmake --build build\n"
+                        f"if [ -x \"./build/{cmake_target}\" ]; then\n"
+                        f"    ./build/{cmake_target}\n"
+                        "else\n"
+                        "    BIN=\"$(find build -maxdepth 2 -type f -perm -111 ! -name '*.so*' ! -name '*.sh' | head -n 1)\"\n"
+                        "    if [ -n \"$BIN\" ]; then\n"
+                        "        \"$BIN\"\n"
+                        "    fi\n"
+                        "fi\n"
                     )
                 elif has_make:
                     new_files["run.sh"] = (
@@ -1146,7 +1360,14 @@ class AIHarnessPackager:
                     "@echo off\n"
                     f"echo Building C/C++ Project: {display_title}...\n"
                     + (
-                        "where cmake >nul 2>nul || (echo [ERROR] CMake not found. Install from https://cmake.org/ & pause & exit /b 1)\ncmake -S . -B build\ncmake --build build\n"
+                        "where cmake >nul 2>nul || (echo [ERROR] CMake not found. Install from https://cmake.org/ & pause & exit /b 1)\n"
+                        "cmake -S . -B build\n"
+                        "cmake --build build\n"
+                        f"if exist \"build\\Debug\\{cmake_target}.exe\" (\n"
+                        f"    \"build\\Debug\\{cmake_target}.exe\"\n"
+                        f") else if exist \"build\\{cmake_target}.exe\" (\n"
+                        f"    \"build\\{cmake_target}.exe\"\n"
+                        ")\n"
                         if has_cmake else
                         ("where make >nul 2>nul || (echo [ERROR] make not found. Install MinGW / MSYS2 & pause & exit /b 1)\nmake\n"
                          if has_make else
@@ -1217,7 +1438,8 @@ class AIHarnessPackager:
 
         # 14. Node.js / JS / TS / React / Vue / Svelte
         elif stack == 'node':
-            if "package.json" not in all_files:
+            has_any_pkg_json = any(p.rsplit('/', 1)[-1].lower() == 'package.json' for p in all_files)
+            if not has_any_pkg_json:
                 entry_js = "server.js" if "server.js" in all_files else "index.js"
                 new_files["package.json"] = json.dumps({
                     "name": project_name.lower(),
@@ -1311,6 +1533,7 @@ class AIHarnessPackager:
                 all_files=all_final_files,
                 stack=stack,
                 verification_summary=verification_summary,
+                has_errors=has_errors,
             )
 
     @classmethod
@@ -1331,31 +1554,101 @@ class AIHarnessPackager:
             return ""
 
     @classmethod
-    def _build_turnkey_readme(cls, display_title: str, all_files: dict, stack: str = 'unknown', verification_summary: str = None, **kwargs) -> str:
+    def _build_manual_command(cls, all_files: dict, stack: str) -> str:
+        if stack == 'subprojects':
+            subprojects = cls._detect_subprojects(all_files)
+            cmds = []
+            for svc in subprojects:
+                sdir = svc['dir']
+                if svc['kind'] == 'node':
+                    cmds.append(f"cd {sdir} && npm install && {svc['cmd_unix']}")
+                elif svc['kind'] == 'node_plain':
+                    cmds.append(f"cd {sdir} && {svc['cmd_unix']}")
+                else:
+                    req_part = "pip install -r requirements.txt && " if svc.get('has_reqs') else ""
+                    cmds.append(f"cd {sdir} && {req_part}{svc['cmd_unix']}")
+            return "\n".join(cmds) if cmds else "./run.sh"
+
+        if stack == 'spring_java':
+            pom_paths = [p for p in all_files if p.rsplit('/', 1)[-1].lower() == 'pom.xml']
+            if pom_paths:
+                pom_content = "\n".join(all_files.get(p, '') or '' for p in pom_paths).lower()
+                mvn = './mvnw' if 'mvnw' in all_files else 'mvn'
+                if 'spring-boot' in pom_content or 'org.springframework.boot' in pom_content:
+                    return f"{mvn} spring-boot:run"
+                main_class = cls._find_java_main_class(all_files)
+                return f"{mvn} compile && java -cp target/classes {main_class}"
+            if any(p.lower().endswith(('build.gradle', 'build.gradle.kts')) for p in all_files):
+                gradle = './gradlew' if 'gradlew' in all_files else 'gradle'
+                return f"{gradle} bootRun"
+            main_class = cls._find_java_main_class(all_files)
+            return f"mkdir -p out && javac -d out $(find . -name '*.java') && java -cp out {main_class}"
+
+        if stack == 'c_cpp':
+            if any(p.rsplit('/', 1)[-1] == 'CMakeLists.txt' for p in all_files):
+                target = cls._find_cmake_target(all_files)
+                return f"cmake -S . -B build && cmake --build build && ./build/{target}"
+            if any(p.rsplit('/', 1)[-1].lower() == 'makefile' for p in all_files):
+                return "make"
+            is_cpp = any(p.endswith(('.cpp', '.cc', '.cxx', '.hpp', '.hxx')) for p in all_files)
+            comp = 'g++' if is_cpp else 'gcc'
+            ext = '*.cpp' if is_cpp else '*.c'
+            return f"{comp} $(find . -name '{ext}') -o app && ./app"
+
+        if stack == 'php':
+            return "php -S localhost:8000 -t public" if any(p.startswith('public/') for p in all_files) else "php -S localhost:8000"
+
+        if stack == 'ruby':
+            rb_files = sorted(p for p in all_files if p.endswith('.rb'))
+            entry_rb = next((c for c in ('app.rb', 'main.rb', 'server.rb') if c in all_files), rb_files[0] if rb_files else 'main.rb')
+            return f"bundle install && bundle exec ruby {entry_rb}" if 'Gemfile' in all_files else f"ruby {entry_rb}"
+
+        static_cmds = {
+            'flutter': 'flutter pub get && flutter run',
+            'laravel': 'composer install && php artisan serve',
+            'rails': 'bundle install && bundle exec rails server',
+            'django': 'python manage.py migrate && python manage.py runserver 127.0.0.1:8000',
+            'python': cls._find_python_entry(all_files)[0],
+            'node': f"npm install && {cls._find_node_script(all_files)}",
+            'static_html': 'python3 -m http.server 8000',
+            'dotnet': 'dotnet restore && dotnet run',
+            'android_kotlin': './gradlew installDebug',
+            'ios_swift': 'xcodegen generate --spec project.yml && xcodebuild -sdk iphonesimulator build',
+            'go': 'go run .',
+            'rust': 'cargo run',
+        }
+        return static_cmds.get(stack, './run.sh')
+
+    @classmethod
+    def _build_turnkey_readme(cls, display_title: str, all_files: dict, stack: str = 'unknown', verification_summary: str = None, has_errors: bool = False, **kwargs) -> str:
         files_list = "\n".join([f"- `{p}`" for p in sorted(all_files.keys()) if p != "README.md"])
         verif_section = cls._build_verification_section(all_files, verification_summary=verification_summary)
         verif_block = f"\n---\n\n{verif_section}" if verif_section else ""
 
-        stack_meta = {
-            'flutter': ('Flutter (Dart)', './run.sh', 'flutter pub get && flutter run'),
-            'laravel': ('Laravel (PHP)', './run.sh', 'composer install && php artisan serve'),
-            'rails': ('Ruby on Rails', './run.sh', 'bundle install && bundle exec rails server'),
-            'django': ('Python (Django)', './run.sh', 'python manage.py migrate && python manage.py runserver 127.0.0.1:8000'),
-            'python': ('Python', './run.sh', cls._find_python_entry(all_files)[0]),
-            'node': ('Node.js', './run.sh', f"npm install && {cls._find_node_script(all_files)}"),
-            'static_html': ('Static HTML', './run.sh', 'python3 -m http.server 8000'),
-            'spring_java': ('Java / Spring', './run.sh', 'mvn spring-boot:run (or ./gradlew bootRun / javac + java)'),
-            'php': ('PHP', './run.sh', 'php -S localhost:8000'),
-            'ruby': ('Ruby', './run.sh', 'ruby main.rb'),
-            'dotnet': ('.NET (C#)', './run.sh', 'dotnet restore && dotnet run'),
-            'android_kotlin': ('Android (Kotlin)', './run.sh', './gradlew installDebug'),
-            'ios_swift': ('iOS (Swift)', './run.sh', 'xcodegen generate && xcodebuild'),
-            'go': ('Go (Golang)', './run.sh', 'go run .'),
-            'rust': ('Rust', './run.sh', 'cargo run'),
-            'c_cpp': ('C / C++', './run.sh', 'make / cmake --build build / gcc'),
+        if not has_errors and verification_summary and 'verification issue(s) remain' in verification_summary:
+            has_errors = True
+
+        stack_labels = {
+            'subprojects': 'Multi-Folder Full-Stack',
+            'flutter': 'Flutter (Dart)',
+            'laravel': 'Laravel (PHP)',
+            'rails': 'Ruby on Rails',
+            'django': 'Python (Django)',
+            'python': 'Python',
+            'node': 'Node.js',
+            'static_html': 'Static HTML',
+            'spring_java': 'Java',
+            'php': 'PHP',
+            'ruby': 'Ruby',
+            'dotnet': '.NET (C#)',
+            'android_kotlin': 'Android (Kotlin)',
+            'ios_swift': 'iOS (Swift)',
+            'go': 'Go (Golang)',
+            'rust': 'Rust',
+            'c_cpp': 'C / C++',
         }
 
-        if stack == 'unknown' or stack not in stack_meta:
+        if stack == 'unknown' or stack not in stack_labels:
             return (
                 f"# {display_title}\n\n"
                 "Generated by **DevDialogue AI** — Lead Systems Architect.\n\n"
@@ -1364,16 +1657,22 @@ class AIHarnessPackager:
                 f"{verif_block}"
             )
 
-        label, one_click, manual_cmd = stack_meta[stack]
+        label = stack_labels[stack]
+        manual_cmd = cls._build_manual_command(all_files, stack)
+        intro_line = (
+            f"This project is a **{label}** application. Verification issues remain and should be reviewed before running."
+            if has_errors
+            else f"This project is a complete **{label}** application ready to run in any IDE or terminal."
+        )
         return (
             f"# {display_title}\n\n"
             "Generated by **DevDialogue AI** — Lead Systems Architect.\n\n"
-            f"This project is a complete **{label}** application ready to run in any IDE or terminal.\n\n"
+            f"{intro_line}\n\n"
             "---\n\n"
             "## Option 1: 1-Click Startup (Recommended)\n\n"
             "- **macOS / Linux**:\n"
             "  ```bash\n"
-            f"  {one_click}\n"
+            "  ./run.sh\n"
             "  ```\n"
             "- **Windows**:\n"
             "  ```cmd\n"

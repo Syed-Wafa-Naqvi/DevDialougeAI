@@ -432,7 +432,19 @@ class CodeRepairEngine:
                 return f"{header}\n\n{breakdown_text}"
 
             if runtime_res and runtime_res.get('executed'):
-                runtime_str = " Compiler/runtime checks passed."
+                compiler_langs = set((runtime_res.get('compiler_checked_languages') or {}).keys())
+                all_project_langs = {
+                    cls._language_for_path(p) for p in (files or {}).keys()
+                    if cls._language_for_path(p) is not None
+                }
+                non_shell_compilers = compiler_langs - {'Shell'}
+                only_shell_project = bool(all_project_langs) and all_project_langs == {'Shell'}
+                # Count compiler checks only when a compiler checked the project's own language
+                # (checking only Shell runner scripts on a non-shell project does not count).
+                if non_shell_compilers or only_shell_project or (not compiler_langs and files is None):
+                    runtime_str = " Compiler checks passed."
+                else:
+                    runtime_str = " Runtime checks were not run."
             elif runtime_res and runtime_res.get('reason') and 'skipped: requires' in runtime_res['reason']:
                 runtime_str = f" ({runtime_res['reason']})."
             else:

@@ -359,3 +359,205 @@ class MultiStackHarnessTests(TestCase):
         self.assertNotIn(".gitignore", out)
         self.assertNotIn("README.md", out)
 
+
+class Fix32RunScriptsAndResultMessagesTests(TestCase):
+    def _build_fallback(self, existing_files, project_name="DemoApp", **kwargs):
+        new_files = {}
+        AIHarnessPackager._apply_fallback_harness(existing_files, new_files, project_name, **kwargs)
+        return new_files
+
+    def _assert_valid_bash(self, script_text, label=""):
+        res = subprocess.run(["bash", "-n"], input=script_text, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 0, f"bash -n failed for {label}: {res.stderr}\n{script_text}")
+
+    def test_1_laravel_and_rails_run_bat_tmp_skel_before_block_and_guarded_rmdir(self):
+        laravel_files = {
+            "composer.json": json.dumps({"require": {"laravel/framework": "^11.0"}}),
+            "routes/web.php": "<?php\n",
+        }
+        out_laravel = self._build_fallback(laravel_files)
+        bat_l = out_laravel["run.bat"]
+        self.assertLess(bat_l.index('set "TMP_SKEL='), bat_l.index("if not exist artisan ("))
+        self.assertIn('if not "%TMP_SKEL%"=="" if exist "%TMP_SKEL%" rmdir /s /q "%TMP_SKEL%"', bat_l)
+
+        rails_files = {
+            "Gemfile": "source 'https://rubygems.org'\ngem 'rails'\n",
+            "config/routes.rb": "Rails.application.routes.draw {}\n",
+        }
+        out_rails = self._build_fallback(rails_files)
+        bat_r = out_rails["run.bat"]
+        self.assertLess(bat_r.index('set "TMP_SKEL='), bat_r.index("if not exist bin\\rails ("))
+        self.assertIn('if not "%TMP_SKEL%"=="" if exist "%TMP_SKEL%" rmdir /s /q "%TMP_SKEL%"', bat_r)
+
+    def test_2_plain_java_run_bat_compiles_all_files_together_via_sources_list(self):
+        files = {
+            "Main.java": "public class Main { public static void main(String[] a) { new Helper(); } }",
+            "Helper.java": "public class Helper {}",
+        }
+        out = self._build_fallback(files)
+        bat = out["run.bat"]
+        self.assertIn("dir /s /b *.java > sources.txt", bat)
+        self.assertIn("javac -d out @sources.txt", bat)
+        self.assertNotIn("for /r %%f in (*.java) do javac", bat)
+
+    def test_3_maven_without_spring_boot_does_not_run_spring_boot_run(self):
+        plain_maven = {
+            "pom.xml": "<project><groupId>com.demo</groupId><artifactId>cli</artifactId></project>",
+            "src/main/java/com/demo/App.java": "package com.demo;\npublic class App { public static void main(String[] a) {} }\n",
+        }
+        out = self._build_fallback(plain_maven)
+        self._assert_valid_bash(out["run.sh"], "plain-maven")
+        self.assertNotIn("spring-boot:run", out["run.sh"])
+        self.assertNotIn("spring-boot:run", out["run.bat"])
+        self.assertNotIn("spring-boot:run", out["README.md"])
+        self.assertIn("mvn compile", out["run.sh"])
+        self.assertIn("java -cp target/classes com.demo.App", out["run.sh"])
+        self.assertIn("java -cp target\\classes com.demo.App", out["run.bat"])
+
+    def test_4_subfolders_install_and_start_without_fake_root_package_json(self):
+        # frontend/package.json + backend/server.js
+        files_node = {
+            "frontend/package.json": json.dumps({"name": "web", "scripts": {"dev": "vite"}}),
+            "frontend/src/App.jsx": "export default function App() { return null; }",
+            "backend/server.js": "console.log('api');",
+        }
+        out_node = self._build_fallback(files_node)
+        self._assert_valid_bash(out_node["run.sh"], "subfolders-node")
+        self.assertNotIn("package.json", out_node)
+        self.assertIn('cd "frontend" && npm install && npm run dev', out_node["run.sh"])
+        self.assertIn('cd "backend" && node server.js', out_node["run.sh"])
+        self.assertIn("frontend", out_node["run.bat"])
+        self.assertIn("backend", out_node["run.bat"])
+        self.assertIn("cd frontend && npm install && npm run dev", out_node["README.md"])
+
+        # frontend/package.json + backend/manage.py
+        files_dj = {
+            "frontend/package.json": json.dumps({"name": "web", "scripts": {"dev": "vite"}}),
+            "backend/manage.py": "import django\n",
+            "backend/requirements.txt": "django>=5.0\n",
+        }
+        out_dj = self._build_fallback(files_dj)
+        self._assert_valid_bash(out_dj["run.sh"], "subfolders-django")
+        self.assertNotIn("package.json", out_dj)
+        self.assertIn('cd "backend"', out_dj["run.sh"])
+        self.assertIn("manage.py runserver", out_dj["run.sh"])
+        self.assertIn('cd "frontend" && npm install && npm run dev', out_dj["run.sh"])
+
+    def test_5_cmake_runs_program_after_building(self):
+        files = {
+            "CMakeLists.txt": "cmake_minimum_required(VERSION 3.16)\nproject(calc)\nadd_executable(calc_app main.cpp)\n",
+            "main.cpp": "int main() { return 0; }\n",
+        }
+        out = self._build_fallback(files)
+        self._assert_valid_bash(out["run.sh"], "cmake-run")
+        self.assertIn("cmake --build build", out["run.sh"])
+        self.assertIn("./build/calc_app", out["run.sh"])
+        self.assertIn("build\\calc_app.exe", out["run.bat"])
+        self.assertIn("./build/calc_app", out["README.md"])
+
+    def test_6_readme_manual_commands_are_real_project_commands(self):
+        plain_java = {"Main.java": "public class Main { public static void main(String[] a) {} }"}
+        readme_java = self._build_fallback(plain_java)["README.md"]
+        self.assertNotIn("or ./gradlew", readme_java)
+        self.assertIn("javac -d out", readme_java)
+        self.assertIn("java -cp out Main", readme_java)
+
+        plain_c = {"main.c": "int main() { return 0; }"}
+        readme_c = self._build_fallback(plain_c)["README.md"]
+        self.assertNotIn("make / cmake", readme_c)
+        self.assertIn("gcc", readme_c)
+
+    def test_7_honest_message_shell_only_does_not_claim_compiler_checks_passed(self):
+        from generator.repair import CodeRepairEngine
+
+        files = {"App.kt": "fun main() {}", "run.sh": "#!/usr/bin/env bash\necho ok\n"}
+        static_res = {
+            'passed': True, 'error_count': 0, 'warning_count': 0, 'issues': [],
+            'checked_files': ['App.kt'], 'unchecked_files': [], 'unchecked_languages': [],
+        }
+        shell_only_runtime = {
+            'executed': True, 'passed': True, 'error_count': 0, 'warning_count': 0, 'issues': [],
+            'compiler_checked_languages': {'Shell': 'bash -n'},
+        }
+        msg = CodeRepairEngine._format_honest_message(
+            2, 0, static_res, 'verified',
+            runtime_res=shell_only_runtime, files=files, static_verif=static_res,
+        )
+        self.assertNotIn("Compiler checks passed", msg)
+        self.assertIn("Runtime checks were not run", msg)
+
+        # When the project's own language IS compiler-checked, it DOES say "Compiler checks passed"
+        java_runtime = {
+            'executed': True, 'passed': True, 'error_count': 0, 'warning_count': 0, 'issues': [],
+            'compiler_checked_languages': {'Java': 'javac -proc:none', 'Shell': 'bash -n'},
+        }
+        java_files = {"Main.java": "public class Main {}", "run.sh": "#!/usr/bin/env bash\necho ok\n"}
+        java_static = {
+            'passed': True, 'error_count': 0, 'warning_count': 0, 'issues': [],
+            'checked_files': ['Main.java'], 'unchecked_files': [], 'unchecked_languages': [],
+        }
+        msg_java = CodeRepairEngine._format_honest_message(
+            2, 0, java_static, 'verified',
+            runtime_res=java_runtime, files=java_files, static_verif=java_static,
+        )
+        self.assertIn("Compiler checks passed", msg_java)
+
+    def test_8_readme_written_from_final_verification_and_not_ready_when_errors_remain(self):
+        from unittest.mock import patch
+        from chat.models import ProjectPlan, ProjectFile
+        from generator.jobs import JobExecutionEngine
+
+        # Direct README check when errors remain
+        err_summary = (
+            "2 files generated. 1 verification issue(s) remain that could not be auto-fixed:\n"
+            "- Main.java: syntax error\n\n"
+            "- **Checked with a compiler/analyzer**: Java (javac -proc:none)\n"
+            "- **Syntax checked only**: None\n"
+            "- **Not checked**: None"
+        )
+        readme_err = AIHarnessPackager._build_turnkey_readme(
+            "BrokenJava",
+            {"Main.java": "class Main {"},
+            stack="spring_java",
+            verification_summary=err_summary,
+            has_errors=True,
+        )
+        self.assertNotIn("ready to run", readme_err.lower())
+        self.assertIn("1 verification issue(s) remain", readme_err)
+
+        # End-to-end JobExecutionEngine updates README.md from final verification result
+        user = User.objects.create_user(username='fix32job', email='fix32@example.com', password='Password123!')
+        session = Session.objects.create(user=user, title="BrokenApp")
+        plan = ProjectPlan.objects.create(
+            session=session,
+            plan_data={
+                "project_name": "BrokenApp",
+                "files": [{"path": "app.py", "purpose": "main", "depends_on": [], "exports": []}],
+            },
+            generation_order=["app.py"],
+            version=1,
+            status="approved",
+        )
+        job = JobExecutionEngine.create_job(session=session, user=user, job_type='generate')
+        fake_repair_res = {
+            'status': 'needs_attention',
+            'files': {'app.py': 'def broken(:\n', 'run.sh': '#!/usr/bin/env bash\npython app.py\n'},
+            'attempts': 1,
+            'verification': {'passed': False, 'error_count': 1, 'warning_count': 0, 'issues': []},
+            'honest_message': (
+                "2 files generated. 1 verification issue(s) remain that could not be auto-fixed:\n"
+                "- app.py: SyntaxError\n\n"
+                "- **Checked with a compiler/analyzer**: None\n"
+                "- **Syntax checked only**: Python\n"
+                "- **Not checked**: None"
+            ),
+        }
+        with patch('generator.code_builder.CodeBuilder.generate_code_for_module', return_value='def broken(:\n'), \
+             patch('generator.repair.CodeRepairEngine.run_repair_loop', return_value=fake_repair_res):
+            JobExecutionEngine.run_job(job.id)
+
+        readme_pf = ProjectFile.objects.get(session=session, path='README.md')
+        self.assertIn("1 verification issue(s) remain", readme_pf.content)
+        self.assertNotIn("ready to run", readme_pf.content.lower())
+
+
