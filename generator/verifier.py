@@ -314,34 +314,103 @@ class StaticVerifier:
                         message=f"References template '{tpl_name}', which does not exist in templates directory."
                     ))
 
-            # Check urls.py view imports / unresolved views
+            # Check urls.py view imports / unresolved views using AST
             if path.endswith('urls.py'):
+                import builtins as _builtins
                 local_symbols = cls._get_module_exported_symbols(tree)
-                # Collect all imported names in urls.py
                 imported_names = set()
+                has_star_import = False
+
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Import):
                         for alias in node.names:
-                            imported_names.add(alias.asname or alias.name)
+                            imported_names.add(alias.asname or alias.name.split('.')[0])
                     elif isinstance(node, ast.ImportFrom):
                         for alias in node.names:
-                            imported_names.add(alias.asname or alias.name)
+                            if alias.name == '*':
+                                has_star_import = True
+                            else:
+                                imported_names.add(alias.asname or alias.name)
+                    elif isinstance(node, ast.Assign):
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Name):
+                                local_symbols.add(tgt.id)
+                    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                        local_symbols.add(node.target.id)
 
-                all_known_views = local_symbols.union(imported_names)
+                if has_star_import:
+                    continue
 
-                for match in re.finditer(r"path\s*\(\s*['\"][^'\"]*['\"]\s*,\s*([a-zA-Z0-9_]+(?:\.as_view\(\))?)", content):
-                    raw_ref = match.group(1)
-                    view_ref = raw_ref.split('.')[0]  # Handle view_fn or views.view_fn
-                    line_no = content[:match.start()].count('\n') + 1
+                all_known_views = local_symbols.union(imported_names).union(set(dir(_builtins)))
 
-                    if view_ref not in all_known_views:
-                        issues.append(cls._create_issue(
-                            file_path=path,
-                            line=line_no,
-                            severity='error',
-                            check='unresolved_url_view',
-                            message=f"URL pattern references view '{raw_ref}', which is not imported or defined in urls.py."
-                        ))
+                def _root_name(expr):
+                    cur = expr
+                    while isinstance(cur, ast.Attribute):
+                        cur = cur.value
+                    return cur.id if isinstance(cur, ast.Name) else None
+
+                def _report_unresolved(name_str, line_no):
+                    issues.append(cls._create_issue(
+                        file_path=path,
+                        line=line_no,
+                        severity='error',
+                        check='unresolved_url_view',
+                        message=f"URL pattern references view '{name_str}', which is not imported or defined in urls.py."
+                    ))
+
+                def _check_view_expr(expr):
+                    if expr is None or isinstance(expr, ast.Lambda):
+                        return
+                    line_no = getattr(expr, 'lineno', 1)
+                    if isinstance(expr, ast.Name):
+                        if expr.id not in all_known_views:
+                            _report_unresolved(expr.id, line_no)
+                    elif isinstance(expr, ast.Attribute):
+                        root = _root_name(expr)
+                        if root and root not in all_known_views:
+                            _report_unresolved(root, line_no)
+                    elif isinstance(expr, ast.Call):
+                        func = expr.func
+                        # include(...) -> only check that `include` itself is known
+                        if (isinstance(func, ast.Name) and func.id == 'include') or (
+                            isinstance(func, ast.Attribute) and func.attr == 'include'
+                        ):
+                            root = _root_name(func)
+                            if root and root not in all_known_views:
+                                _report_unresolved(root, line_no)
+                            return
+                        # View.as_view(...) -> check View / views.View
+                        if isinstance(func, ast.Attribute) and func.attr == 'as_view':
+                            root = _root_name(func.value)
+                            if root and root not in all_known_views:
+                                _report_unresolved(root, line_no)
+                            return
+                        # Decorated view, e.g. login_required(my_view) or decorator(arg)(my_view)
+                        _check_view_expr(func)
+                        for arg in expr.args:
+                            if isinstance(arg, (ast.Name, ast.Attribute, ast.Call, ast.Lambda)):
+                                _check_view_expr(arg)
+
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    func = node.func
+                    is_url_call = (
+                        (isinstance(func, ast.Name) and func.id in ('path', 're_path'))
+                        or (isinstance(func, ast.Attribute) and func.attr in ('path', 're_path'))
+                    )
+                    if not is_url_call:
+                        continue
+                    view_arg = None
+                    if len(node.args) >= 2:
+                        view_arg = node.args[1]
+                    else:
+                        for kw in node.keywords:
+                            if kw.arg == 'view':
+                                view_arg = kw.value
+                                break
+                    if view_arg is not None:
+                        _check_view_expr(view_arg)
 
         return issues
 

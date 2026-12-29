@@ -904,5 +904,238 @@ class Fix34SingleProjectAndFullMultiPartSetupTests(Fix33MultiPartAndStaticHtmlTe
         self.assertEqual(ports, [8000, 8001])
 
 
+class Fix36DjangoMigrationsReadmeAndUrlsTests(Fix33MultiPartAndStaticHtmlTests):
+    def test_1_full_job_django_items_and_apps_orders_creates_both_tables_from_run_sh(self):
+        import os
+        import sqlite3
+        import sys
+        import tempfile
+
+        files = {
+            "manage.py": (
+                "#!/usr/bin/env python\n"
+                "import os\n"
+                "import sys\n"
+                "def main():\n"
+                "    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'proj.settings')\n"
+                "    from django.core.management import execute_from_command_line\n"
+                "    execute_from_command_line(sys.argv)\n"
+                "if __name__ == '__main__':\n"
+                "    main()\n"
+            ),
+            "requirements.txt": "django>=5.0\n",
+            "proj/__init__.py": "",
+            "proj/settings.py": (
+                "from pathlib import Path\n"
+                "BASE_DIR = Path(__file__).resolve().parent.parent\n"
+                "SECRET_KEY = 'test-key'\n"
+                "DEBUG = True\n"
+                "ALLOWED_HOSTS = ['*']\n"
+                "INSTALLED_APPS = [\n"
+                "    'django.contrib.contenttypes',\n"
+                "    'django.contrib.auth',\n"
+                "    'items',\n"
+                "    'apps.orders',\n"
+                "]\n"
+                "ROOT_URLCONF = 'proj.urls'\n"
+                "DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': BASE_DIR / 'db.sqlite3'}}\n"
+                "DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'\n"
+            ),
+            "proj/urls.py": "from django.urls import path\nurlpatterns = []\n",
+            "items/__init__.py": "",
+            "items/models.py": (
+                "from django.db import models\n"
+                "class Item(models.Model):\n"
+                "    name = models.CharField(max_length=100)\n"
+            ),
+            "apps/__init__.py": "",
+            "apps/orders/__init__.py": "",
+            "apps/orders/apps.py": (
+                "from django.apps import AppConfig\n"
+                "class OrdersConfig(AppConfig):\n"
+                "    default_auto_field = 'django.db.models.BigAutoField'\n"
+                "    name = 'apps.orders'\n"
+            ),
+            "apps/orders/models.py": (
+                "from django.db import models\n"
+                "class Order(models.Model):\n"
+                "    code = models.CharField(max_length=50)\n"
+            ),
+        }
+
+        job, session, zf = self._run_full_job_and_open_zip("ShopDjango", files)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected errors: {job.result_summary}")
+
+        sh = zf["run.sh"]
+        bat = zf["run.bat"]
+        self._assert_valid_bash(sh, "django-items-orders")
+        self.assertIn("python manage.py makemigrations items orders", sh)
+        self.assertNotIn("|| true", sh)
+        self.assertNotIn("makemigrations app", sh)
+        self.assertIn("python manage.py makemigrations items orders", bat)
+
+        # Extract the exact makemigrations & migrate commands from run.sh and execute them in a temp dir
+        mig_cmds = [
+            ln.strip() for ln in sh.splitlines()
+            if ln.strip().startswith("python manage.py makemigrations") or ln.strip() == "python manage.py migrate"
+        ]
+        self.assertEqual(mig_cmds, ["python manage.py makemigrations items orders", "python manage.py migrate"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for rel_path, content in zf.items():
+                fp = os.path.join(tmpdir, rel_path)
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                with open(fp, "w", encoding="utf-8") as f:
+                    f.write(content)
+
+            clean_env = {k: v for k, v in os.environ.items() if k != 'DJANGO_SETTINGS_MODULE'}
+            for cmd_str in mig_cmds:
+                argv = [sys.executable] + cmd_str.split()[1:]
+                proc = subprocess.run(argv, cwd=tmpdir, env=clean_env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, f"Command failed: {cmd_str}\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+
+            db_path = os.path.join(tmpdir, "db.sqlite3")
+            self.assertTrue(os.path.exists(db_path), "db.sqlite3 was not created by migrate")
+            conn = sqlite3.connect(db_path)
+            try:
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            finally:
+                conn.close()
+            self.assertIn("items_item", tables)
+            self.assertIn("orders_order", tables)
+
+    def test_2_django_in_backend_and_appconfig_label_and_no_models(self):
+        # Django in backend/ with AppConfig.label override
+        files = {
+            "backend/manage.py": "import django\n",
+            "backend/requirements.txt": "django>=5.0\n",
+            "backend/items/models.py": "from django.db import models\nclass Item(models.Model): pass\n",
+            "backend/apps/orders/apps.py": "from django.apps import AppConfig\nclass OrdersCfg(AppConfig):\n    label = 'shop_orders'\n",
+            "backend/apps/orders/models.py": "from django.db import models\nclass Order(models.Model): pass\n",
+            "frontend/package.json": json.dumps({"name": "web", "scripts": {"dev": "vite"}}),
+            "frontend/src/App.jsx": "export default function App() { return null; }\n",
+        }
+        out = {}
+        AIHarnessPackager._apply_fallback_harness(files, out, "MultiDjango")
+        self._assert_valid_bash(out["run.sh"], "django-backend")
+        self.assertIn("python manage.py makemigrations items shop_orders", out["run.sh"])
+        self.assertIn("python manage.py makemigrations items shop_orders", out["run.bat"])
+        self.assertNotIn("makemigrations items shop_orders || true", out["run.sh"])
+
+        # Django with NO apps with models -> only migrate, no makemigrations
+        no_model_files = {
+            "manage.py": "import django\n",
+            "proj/settings.py": "DEBUG = True\n",
+        }
+        out_nm = {}
+        AIHarnessPackager._apply_fallback_harness(no_model_files, out_nm, "NoModelsDjango")
+        self.assertNotIn("makemigrations", out_nm["run.sh"])
+        self.assertIn("python manage.py migrate", out_nm["run.sh"])
+
+    def test_3_ai_written_django_runner_without_makemigrations_is_replaced(self):
+        from unittest.mock import patch
+
+        user = User.objects.create_user(username='fix36ai', email='fix36ai@example.com', password='Password123!')
+        session = Session.objects.create(user=user, title="AIDjango")
+        existing = {
+            "manage.py": "import django\n",
+            "items/models.py": "from django.db import models\nclass Item(models.Model): pass\n",
+            "apps/orders/models.py": "from django.db import models\nclass Order(models.Model): pass\n",
+        }
+        bad_ai_resp = json.dumps({
+            "detected_language": "python",
+            "files": [
+                {"path": "run.sh", "content": "#!/usr/bin/env bash\npython manage.py migrate\npython manage.py runserver\n"},
+                {"path": "run.bat", "content": "@echo off\npython manage.py migrate\npython manage.py runserver\n"},
+            ],
+        })
+        with patch('llm_engine.router.LLMRouter.generate', return_value=bad_ai_resp):
+            harness = AIHarnessPackager.generate_harness(session, existing, "AIDjango")
+
+        self.assertIn("python manage.py makemigrations items orders", harness["run.sh"])
+        self.assertIn("python manage.py makemigrations items orders", harness["run.bat"])
+
+    def test_4_readme_manual_commands_per_python_type_have_venv_and_os_sections(self):
+        cases = [
+            (
+                "django",
+                {"manage.py": "import django\n", "items/models.py": "class A: pass\n"},
+                ["python3 -m venv venv", "source venv/bin/activate", "venv\\Scripts\\activate.bat", "pip install -r requirements.txt", "python manage.py makemigrations items", "python manage.py migrate"],
+            ),
+            (
+                "python",
+                {"app.py": "from flask import Flask\napp = Flask(__name__)\n"},
+                ["python3 -m venv venv", "source venv/bin/activate", "venv\\Scripts\\activate.bat", "pip install -r requirements.txt", "python app.py"],
+            ),
+            (
+                "python",
+                {"main.py": "from fastapi import FastAPI\napp = FastAPI()\n"},
+                ["python3 -m venv venv", "source venv/bin/activate", "venv\\Scripts\\activate.bat", "pip install -r requirements.txt", "uvicorn main:app"],
+            ),
+            (
+                "python",
+                {"cli.py": "print('hi')\n"},
+                ["python3 -m venv venv", "source venv/bin/activate", "venv\\Scripts\\activate.bat", "pip install -r requirements.txt", "python cli.py"],
+            ),
+        ]
+        for stack, files, expected_snippets in cases:
+            readme = AIHarnessPackager._build_turnkey_readme("PyDemo", files, stack=stack)
+            self.assertIn("**macOS / Linux**", readme)
+            self.assertIn("**Windows**", readme)
+            for snippet in expected_snippets:
+                self.assertIn(snippet, readme, f"Missing {snippet!r} in README for {stack} ({list(files.keys())})")
+
+    def test_5_verifier_ast_url_check_handles_all_valid_and_invalid_url_styles(self):
+        from generator.verifier import StaticVerifier
+
+        valid_files = {
+            "shop/views.py": (
+                "from django.http import HttpResponse\n"
+                "from django.views import View\n"
+                "def home(request): return HttpResponse('hi')\n"
+                "def secret(request): return HttpResponse('secret')\n"
+                "class ItemView(View): pass\n"
+            ),
+            "shop/urls.py": (
+                "from django.urls import path, include\n"
+                "from django.http import HttpResponse\n"
+                "from django.contrib.auth.decorators import login_required\n"
+                "from . import views\n"
+                "from .views import ItemView, secret\n"
+                "urlpatterns = [\n"
+                "    path('ping/', lambda request: HttpResponse('pong')),\n"
+                "    path('api/', include('api.urls')),\n"
+                "    path('items/', ItemView.as_view()),\n"
+                "    path('home/', views.home),\n"
+                "    path('secret/', login_required(secret)),\n"
+                "    path('secret2/', login_required(ItemView.as_view())),\n"
+                "]\n"
+            ),
+        }
+        res_ok = StaticVerifier.verify_project(valid_files)
+        url_errors = [i for i in res_ok['issues'] if i['check'] == 'unresolved_url_view']
+        self.assertEqual(url_errors, [], f"False URL errors: {url_errors}")
+
+        invalid_files = {
+            "shop/urls.py": (
+                "from django.urls import path\n"
+                "from django.contrib.auth.decorators import login_required\n"
+                "urlpatterns = [\n"
+                "    path('bad1/', missing_view),\n"
+                "    path('bad2/', MissingClass.as_view()),\n"
+                "    path('bad3/', login_required(also_missing)),\n"
+                "]\n"
+            ),
+        }
+        res_bad = StaticVerifier.verify_project(invalid_files)
+        bad_msgs = [i['message'] for i in res_bad['issues'] if i['check'] == 'unresolved_url_view']
+        self.assertEqual(len(bad_msgs), 3, f"Expected 3 unresolved URL errors, got: {bad_msgs}")
+        self.assertTrue(any('missing_view' in m for m in bad_msgs))
+        self.assertTrue(any('MissingClass' in m for m in bad_msgs))
+        self.assertTrue(any('also_missing' in m for m in bad_msgs))
+
+
+
 
 

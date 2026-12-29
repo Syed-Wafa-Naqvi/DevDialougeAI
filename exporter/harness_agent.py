@@ -131,6 +131,12 @@ class AIHarnessPackager:
                 new_files.pop("run.sh", None)
                 new_files.pop("run.bat", None)
                 new_files.pop("README.md", None)
+        elif detected_stack == 'django':
+            django_apps = cls._find_django_app_labels(existing_files)
+            if "run.sh" in new_files and not cls._django_script_has_valid_migrations(new_files["run.sh"], django_apps):
+                new_files.pop("run.sh", None)
+            if "run.bat" in new_files and not cls._django_script_has_valid_migrations(new_files["run.bat"], django_apps):
+                new_files.pop("run.bat", None)
         elif detected_stack != 'django' and "run.sh" in new_files and "manage.py" in new_files["run.sh"] and "manage.py" not in existing_files:
             new_files.pop("run.sh", None)
             new_files.pop("run.bat", None)
@@ -698,6 +704,81 @@ class AIHarnessPackager:
         return parts
 
     @classmethod
+    def _find_django_app_labels(cls, all_files: dict) -> list:
+        """
+        Finds real Django apps that have models (a folder containing models.py or a models/
+        package). Excludes settings folders unless they also have models.
+        Uses AppConfig.label from apps.py if set, otherwise the last folder name
+        (e.g. apps/items -> items).
+        """
+        app_dirs = set()
+        for path in (all_files or {}).keys():
+            norm = path.replace('\\', '/').lstrip('./')
+            parts = norm.split('/')
+            if len(parts) >= 2 and parts[-1] == 'models.py':
+                app_dirs.add('/'.join(parts[:-1]))
+            elif len(parts) >= 3 and parts[-2] == 'models' and parts[-1].endswith('.py'):
+                app_dirs.add('/'.join(parts[:-2]))
+
+        labels = []
+        for app_dir in sorted(app_dirs):
+            label = None
+            apps_py = all_files.get(f"{app_dir}/apps.py", '') or ''
+            if apps_py:
+                try:
+                    import ast as _ast
+                    tree = _ast.parse(apps_py)
+                    for node in tree.body:
+                        if isinstance(node, _ast.ClassDef):
+                            is_app_cfg = any(
+                                (isinstance(b, _ast.Name) and 'AppConfig' in b.id)
+                                or (isinstance(b, _ast.Attribute) and 'AppConfig' in b.attr)
+                                for b in node.bases
+                            )
+                            if is_app_cfg:
+                                for stmt in node.body:
+                                    if isinstance(stmt, _ast.Assign):
+                                        for tgt in stmt.targets:
+                                            if isinstance(tgt, _ast.Name) and tgt.id == 'label':
+                                                if isinstance(stmt.value, _ast.Constant) and isinstance(stmt.value.value, str) and stmt.value.value.strip():
+                                                    label = stmt.value.value.strip()
+                except Exception:
+                    m = re.search(r'^\s*label\s*=\s*[\'"]([a-zA-Z0-9_]+)[\'"]', apps_py, re.MULTILINE)
+                    if m:
+                        label = m.group(1)
+            if not label:
+                label = app_dir.rsplit('/', 1)[-1]
+            if label and label not in labels:
+                labels.append(label)
+        return sorted(labels)
+
+    @classmethod
+    def _django_script_has_valid_migrations(cls, script: str, app_labels: list) -> bool:
+        """
+        Checks that a Django runner script runs makemigrations for all detected app labels
+        before migrate (without hiding errors via '|| true').
+        """
+        if not script:
+            return False
+        mig_match = re.search(r'manage\.py\s+migrate\b', script)
+        if not mig_match:
+            return False
+        if not app_labels:
+            # No apps with models: must not run a bogus 'makemigrations app'
+            return not bool(re.search(r'manage\.py\s+makemigrations\s+app\b', script))
+        before_migrate = script[:mig_match.start()]
+        mm_lines = [
+            ln for ln in before_migrate.splitlines()
+            if 'makemigrations' in ln and 'manage.py' in ln
+        ]
+        if not mm_lines:
+            return False
+        if any('|| true' in ln for ln in mm_lines):
+            return False
+        combined_mm = " ".join(mm_lines)
+        return all(re.search(r'\b' + re.escape(lbl) + r'\b', combined_mm) for lbl in app_labels)
+
+    @classmethod
     def _find_java_main_class(cls, all_files: dict) -> str:
         java_files = sorted(p for p in all_files if p.endswith('.java'))
         for p in java_files:
@@ -921,6 +1002,8 @@ class AIHarnessPackager:
         # 3. Django
         if stack == 'django':
             p_num = port or 8000
+            app_labels = cls._find_django_app_labels(all_files)
+            makemig_line = f"python manage.py makemigrations {' '.join(app_labels)}\n" if app_labels else ""
             sh_body = (
                 f"echo 'Starting {display_title}...'\n\n"
                 "PY_BIN=''\n"
@@ -950,7 +1033,7 @@ class AIHarnessPackager:
                 "fi\n"
                 "source venv/bin/activate\n"
                 "if [ -f 'requirements.txt' ]; then pip install -r requirements.txt; fi\n"
-                "python manage.py makemigrations app || true\n"
+                f"{makemig_line}"
                 "python manage.py migrate\n"
                 f"python manage.py runserver 127.0.0.1:{p_num}\n"
             )
@@ -960,7 +1043,7 @@ class AIHarnessPackager:
                 "if not exist venv ( python -m venv venv )\n"
                 "call venv\\Scripts\\activate.bat\n"
                 "if exist requirements.txt pip install -r requirements.txt\n"
-                "python manage.py makemigrations app\n"
+                f"{makemig_line}"
                 "python manage.py migrate\n"
                 f"python manage.py runserver 127.0.0.1:{p_num}\n"
             )
@@ -1723,12 +1806,22 @@ class AIHarnessPackager:
             return f"bundle install && bundle exec ruby {entry_rb}" if 'Gemfile' in all_files else f"ruby {entry_rb}"
 
         p_num = port or 8000
+        if stack == 'django':
+            app_labels = cls._find_django_app_labels(all_files)
+            makemig = f"python manage.py makemigrations {' '.join(app_labels)} && " if app_labels else ""
+            return (
+                "python3 -m venv venv && source venv/bin/activate && "
+                f"pip install -r requirements.txt && {makemig}python manage.py migrate && "
+                f"python manage.py runserver 127.0.0.1:{p_num}"
+            )
+        if stack == 'python':
+            run_unix = cls._find_python_entry(all_files, port=p_num)[0]
+            return f"python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt && {run_unix}"
+
         static_cmds = {
             'flutter': 'flutter pub get && flutter run',
             'laravel': f"composer install && php artisan serve --host=127.0.0.1 --port={p_num}" if port else 'composer install && php artisan serve',
             'rails': f"bundle install && bundle exec rails server -p {port}" if port else 'bundle install && bundle exec rails server',
-            'django': f'python manage.py migrate && python manage.py runserver 127.0.0.1:{p_num}',
-            'python': cls._find_python_entry(all_files, port=p_num)[0],
             'node': f"npm install && {cls._find_node_script(all_files)}",
             'static_html': f'python3 -m http.server {p_num}',
             'dotnet': 'dotnet restore && dotnet run',
@@ -1738,6 +1831,39 @@ class AIHarnessPackager:
             'rust': 'cargo run',
         }
         return static_cmds.get(stack, './run.sh')
+
+    @classmethod
+    def _build_python_manual_section(cls, all_files: dict, stack: str, port: int = None) -> str:
+        p_num = port or 8000
+        if stack == 'django':
+            app_labels = cls._find_django_app_labels(all_files)
+            mm_line = f"python manage.py makemigrations {' '.join(app_labels)}\n" if app_labels else ""
+            tail = f"{mm_line}python manage.py migrate\npython manage.py runserver 127.0.0.1:{p_num}"
+        else:
+            tail = cls._find_python_entry(all_files, port=p_num)[0]
+        unix_block = (
+            "python3 -m venv venv\n"
+            "source venv/bin/activate\n"
+            "pip install -r requirements.txt\n"
+            f"{tail}"
+        )
+        win_block = (
+            "python -m venv venv\n"
+            "venv\\Scripts\\activate.bat\n"
+            "pip install -r requirements.txt\n"
+            f"{tail}"
+        )
+        return (
+            "## Option 2: Manual Terminal Run\n\n"
+            "- **macOS / Linux**:\n"
+            "  ```bash\n"
+            + "\n".join(f"  {ln}" for ln in unix_block.splitlines()) + "\n"
+            "  ```\n"
+            "- **Windows**:\n"
+            "  ```cmd\n"
+            + "\n".join(f"  {ln}" for ln in win_block.splitlines()) + "\n"
+            "  ```"
+        )
 
     @classmethod
     def _build_turnkey_readme(cls, display_title: str, all_files: dict, stack: str = 'unknown', verification_summary: str = None, has_errors: bool = False, **kwargs) -> str:
@@ -1778,7 +1904,16 @@ class AIHarnessPackager:
             )
 
         label = stack_labels[stack]
-        manual_cmd = cls._build_manual_command(all_files, stack)
+        if stack in ('django', 'python'):
+            manual_section = cls._build_python_manual_section(all_files, stack)
+        else:
+            manual_cmd = cls._build_manual_command(all_files, stack)
+            manual_section = (
+                "## Option 2: Manual Terminal Run\n\n"
+                "```bash\n"
+                f"{manual_cmd}\n"
+                "```"
+            )
         intro_line = (
             f"This project is a **{label}** application. Verification issues remain and should be reviewed before running."
             if has_errors
@@ -1799,10 +1934,7 @@ class AIHarnessPackager:
             "  run.bat\n"
             "  ```\n\n"
             "---\n\n"
-            "## Option 2: Manual Terminal Run\n\n"
-            "```bash\n"
-            f"{manual_cmd}\n"
-            "```\n\n"
+            f"{manual_section}\n\n"
             "---\n\n"
             "## Architecture & File Breakdown\n\n"
             f"{files_list}\n"
