@@ -294,6 +294,29 @@ class CodeBuilder:
         'dockerfile': {'dockerfile', 'docker'},
     }
 
+    ALLOW_EMPTY_FILES = {'__init__.py', '.gitkeep', 'py.typed'}
+
+    @classmethod
+    def can_be_empty(cls, module_name: str) -> bool:
+        basename = (module_name or '').rsplit('/', 1)[-1].lower()
+        return basename in cls.ALLOW_EMPTY_FILES
+
+    @classmethod
+    def should_skip_ai_for_empty_file(cls, module_name: str, plan_data: dict = None) -> bool:
+        """
+        Returns True for files allowed to be empty (__init__.py, .gitkeep, py.typed)
+        when the plan specifies no exports for that file.
+        """
+        if not cls.can_be_empty(module_name):
+            return False
+        if isinstance(plan_data, dict):
+            for f in plan_data.get('files', []) or []:
+                if isinstance(f, dict) and f.get('path') == module_name:
+                    exports = f.get('exports')
+                    if isinstance(exports, list) and len(exports) > 0:
+                        return False
+        return True
+
     @classmethod
     def _is_valid_python(cls, code: str) -> bool:
         try:
@@ -314,9 +337,14 @@ class CodeBuilder:
         - Otherwise, extract unindented fenced blocks and select only one (prefer language matching
           the file extension, otherwise the longest block).
         - If there are no fences, return the text unchanged.
-        - If the resulting content is empty, raise ValueError.
+        - For files allowed to be empty (__init__.py, .gitkeep, py.typed), return "" instead of raising.
+        - For all other files, if the resulting content is empty, raise ValueError.
         """
+        allow_empty = cls.can_be_empty(module_name)
+
         if raw_code is None or not raw_code.strip():
+            if allow_empty:
+                return ""
             raise ValueError(f"Generated code for '{module_name}' is empty.")
 
         # No fences at all -> return unchanged
@@ -356,6 +384,8 @@ class CodeBuilder:
             if open_match and re.match(rf'^{re.escape(open_match.group(1))}[ \t]*$', lines[-1]):
                 inner = "\n".join(lines[1:-1]).strip()
                 if not inner:
+                    if allow_empty:
+                        return ""
                     raise ValueError(f"Generated code for '{module_name}' is empty.")
                 if is_py:
                     if cls._is_valid_python(inner):
@@ -392,8 +422,65 @@ class CodeBuilder:
             stripped_lines = stripped_lines[:-1]
         fallback = "\n".join(stripped_lines).strip()
         if not fallback:
+            if allow_empty:
+                return ""
             raise ValueError(f"Generated code for '{module_name}' is empty.")
         return fallback
+
+    @classmethod
+    def generate_code_with_retries(
+        cls,
+        module_name: str,
+        requirements_summary: str,
+        modifications: str = "",
+        tech_stack: str = None,
+        all_files: list = None,
+        existing_files: dict = None,
+        provider_name: str = None,
+        session=None,
+        user=None,
+        plan_data: dict = None,
+        max_empty_retries: int = 2,
+    ) -> tuple:
+        """
+        Generates code for a module with empty-file handling:
+        - Files allowed to be empty (__init__.py, .gitkeep, py.typed) with no exports in
+          plan_data are created directly as "" without calling the AI.
+        - Other files that receive an empty reply are retried up to `max_empty_retries` times.
+        - If still empty after retries, returns ("", True) so the caller can mark the file
+          'has_issues' and continue generating the rest of the project.
+        Returns (code_content: str, had_empty_issue: bool).
+        """
+        if cls.should_skip_ai_for_empty_file(module_name, plan_data=plan_data):
+            return "", False
+
+        curr_mods = modifications
+        for attempt in range(max_empty_retries + 1):
+            try:
+                code = cls.generate_code_for_module(
+                    module_name=module_name,
+                    requirements_summary=requirements_summary,
+                    modifications=curr_mods,
+                    tech_stack=tech_stack,
+                    all_files=all_files,
+                    existing_files=existing_files,
+                    provider_name=provider_name,
+                    session=session,
+                    user=user,
+                )
+                return code, False
+            except ValueError as e:
+                if "is empty" not in str(e):
+                    raise
+                if attempt < max_empty_retries:
+                    retry_hint = (
+                        f"Your previous reply for `{module_name}` was empty. "
+                        "Provide the complete, non-empty source code for this file."
+                    )
+                    curr_mods = f"{modifications}\n{retry_hint}".strip() if modifications else retry_hint
+                    continue
+                return "", True
+        return "", True
 
     @classmethod
     def generate_code_for_module(

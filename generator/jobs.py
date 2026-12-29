@@ -207,6 +207,7 @@ class JobExecutionEngine:
         logger.info("[CODEGEN START] Session #%s | Generating %d files: %s", session.id, total_files, gen_order)
 
         generated_files = dict(existing_files)
+        empty_failed_files = []
 
         for idx, file_path in enumerate(gen_order):
             # Check cancellation between files
@@ -219,33 +220,44 @@ class JobExecutionEngine:
             job.log_event('file_started', f"Writing file ({idx+1}/{total_files}): '{file_path}'...")
             logger.info("[WRITING FILE] (%d/%d) '%s'...", idx + 1, total_files, file_path)
             
-            # Generate code module with cross-file awareness
-            code_content = CodeBuilder.generate_code_for_module(
+            # Generate code module with cross-file awareness, skipping AI for empty-allowed files with no exports
+            # and retrying up to 2 times on unexpected empty replies.
+            code_content, had_empty_issue = CodeBuilder.generate_code_with_retries(
                 module_name=file_path,
                 requirements_summary=srs_summary,
                 all_files=gen_order,
                 existing_files=generated_files,
                 provider_name=provider_name,
                 session=session,
-                user=job.user
+                user=job.user,
+                plan_data=plan_data,
+                max_empty_retries=2,
             )
             generated_files[file_path] = code_content
-            logger.info("[FILE GENERATED] '%s' (%d lines)", file_path, len(code_content.splitlines()))
+            file_status = 'has_issues' if had_empty_issue else 'generated'
+            if had_empty_issue:
+                empty_failed_files.append(file_path)
+                logger.warning("[FILE EMPTY AFTER RETRIES] '%s' marked has_issues; continuing.", file_path)
+            else:
+                logger.info("[FILE GENERATED] '%s' (%d lines)", file_path, len(code_content.splitlines()))
 
             # Save / version ProjectFile
             pf, created = ProjectFile.objects.get_or_create(
                 session=session,
                 path=file_path,
-                defaults={'content': code_content, 'status': 'generated', 'current_version': 1}
+                defaults={'content': code_content, 'status': file_status, 'current_version': 1}
             )
             if not created:
                 pf.create_new_version(code_content, source='generate')
+                if pf.status != file_status:
+                    pf.status = file_status
+                    pf.save(update_fields=['status'])
 
 
             job.progress_current = (idx + 1) * 10
             job.updated_at = timezone.now()
             job.save(update_fields=['progress_current', 'updated_at'])
-            job.log_event('file_done', f"Completed '{file_path}'.")
+            job.log_event('file_done', f"Completed '{file_path}'." if not had_empty_issue else f"'{file_path}' returned empty after retries (marked has_issues).")
 
         # Generate complete runner, build manifests and asset directories before verification
         from exporter.harness_agent import AIHarnessPackager
@@ -316,6 +328,28 @@ class JobExecutionEngine:
             else:
                 ProjectFile.objects.create(session=session, path=r_path, content=r_content, status='verified', current_version=1)
 
+        # Ensure files that remained empty after retries stay marked has_issues and prevent reporting 'passed'
+        final_status = repair_res['status']
+        final_message = repair_res['honest_message']
+        if empty_failed_files:
+            still_empty = [
+                p for p in empty_failed_files
+                if not (repair_res['files'].get(p) or '').strip()
+            ]
+            if still_empty:
+                session.project_files.filter(path__in=still_empty).update(status='has_issues')
+                final_status = 'needs_attention'
+                empty_list = "\n".join(f"- {p}: empty reply from AI after retries" for p in still_empty)
+                # Strip any misleading "passed" wording when empty files remain
+                breakdown_part = ""
+                if "- **Checked with a compiler/analyzer**" in final_message:
+                    breakdown_part = "\n\n" + final_message[final_message.index("- **Checked with a compiler/analyzer**"):]
+                final_message = (
+                    f"{len(repair_res['files'])} files generated. "
+                    f"{len(still_empty)} file(s) could not be generated (empty AI response) and were marked has_issues:\n"
+                    f"{empty_list}{breakdown_part}"
+                )
+
         # Rewrite harness-generated README.md from the final verification result so it matches chat
         if not had_user_readme:
             final_files = dict(repair_res['files'])
@@ -324,8 +358,8 @@ class JobExecutionEngine:
                 display_title=project_name.replace('_', ' '),
                 all_files=final_files,
                 stack=final_stack,
-                verification_summary=repair_res['honest_message'],
-                has_errors=(repair_res['status'] == 'needs_attention'),
+                verification_summary=final_message,
+                has_errors=(final_status == 'needs_attention'),
             )
             readme_pf = session.project_files.filter(path='README.md').first()
             if readme_pf:
@@ -334,7 +368,6 @@ class JobExecutionEngine:
             else:
                 ProjectFile.objects.create(session=session, path='README.md', content=final_readme, status='verified', current_version=1)
 
-        final_status = repair_res['status']
         if final_status in ('verified', 'verified_with_warnings'):
             SessionStateMachine.transition_to(session, 'ready')
         else:
@@ -342,9 +375,9 @@ class JobExecutionEngine:
 
         job.status = 'succeeded'
         job.progress_current = job.progress_total
-        job.result_summary = repair_res['honest_message']
+        job.result_summary = final_message
         job.updated_at = timezone.now()
         job.save(update_fields=['status', 'progress_current', 'result_summary', 'updated_at'])
-        logger.info("[JOB FINISHED] Job #%s completed | Session #%s status: %s | %s", job.id, session.id, session.status, repair_res['honest_message'])
+        logger.info("[JOB FINISHED] Job #%s completed | Session #%s status: %s | %s", job.id, session.id, session.status, final_message)
 
-        job.log_event('verify_result', repair_res['honest_message'], data=repair_res['verification'])
+        job.log_event('verify_result', final_message, data=repair_res['verification'])

@@ -2344,6 +2344,257 @@ class Fix31StackDetectionAndRulesTests(TestCase):
         self.assertIn("go.mod", go_files)
 
 
+class Fix35EmptyFileHandlingTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='fix35user', email='fix35@example.com', password='Password123!')
+
+    def test_extract_code_allows_empty_only_for_empty_allowed_files(self):
+        from generator.code_builder import CodeBuilder
+
+        for allowed in ("shop/__init__.py", "shop/migrations/__init__.py", "assets/.gitkeep", "pkg/py.typed"):
+            self.assertEqual(CodeBuilder._extract_code_from_response("", allowed), "")
+            self.assertEqual(CodeBuilder._extract_code_from_response("   \n", allowed), "")
+            self.assertEqual(CodeBuilder._extract_code_from_response("```python\n```", allowed), "")
+            self.assertEqual(CodeBuilder._extract_code_from_response("# comment", allowed), "# comment")
+
+        # Normal files still raise ValueError on empty replies
+        with self.assertRaises(ValueError):
+            CodeBuilder._extract_code_from_response("", "shop/views.py")
+        with self.assertRaises(ValueError):
+            CodeBuilder._extract_code_from_response("```python\n```", "shop/views.py")
+
+    def test_mode1_django_plan_init_files_and_ai_skip_when_no_exports(self):
+        from unittest.mock import patch
+        from generator.jobs import JobExecutionEngine
+
+        # 1. Plan with shop/__init__.py (with exports -> calls AI) and
+        #    shop/migrations/__init__.py + assets/.gitkeep (no exports -> skips AI)
+        session = Session.objects.create(user=self.user, title="DjangoShop")
+        ProjectPlan.objects.create(
+            session=session,
+            plan_data={
+                "project_name": "DjangoShop",
+                "files": [
+                    {"path": "shop/__init__.py", "purpose": "pkg", "depends_on": [], "exports": [{"name": "VERSION"}]},
+                    {"path": "shop/migrations/__init__.py", "purpose": "migrations", "depends_on": [], "exports": []},
+                    {"path": "assets/.gitkeep", "purpose": "placeholder", "depends_on": [], "exports": []},
+                    {"path": "shop/models.py", "purpose": "models", "depends_on": [], "exports": []},
+                ],
+            },
+            generation_order=[
+                "shop/__init__.py",
+                "shop/migrations/__init__.py",
+                "assets/.gitkeep",
+                "shop/models.py",
+            ],
+            version=1,
+            status="approved",
+        )
+        job = JobExecutionEngine.create_job(session=session, user=self.user, job_type='generate')
+        ai_called_for = []
+
+        def _fake_llm(prompt="", purpose="", **kwargs):
+            if purpose == 'codegen':
+                first_line = prompt.splitlines()[0] if prompt else ""
+                for mod in ("shop/__init__.py", "shop/migrations/__init__.py", "assets/.gitkeep", "shop/models.py"):
+                    if f"`{mod}`" in first_line:
+                        ai_called_for.append(mod)
+                        if mod == "shop/__init__.py":
+                            return "VERSION = '1.0.0'\n"
+                        return "class Item:\n    pass\n"
+            return "{}"
+
+        with patch('llm_engine.router.LLMRouter.generate', side_effect=_fake_llm):
+            JobExecutionEngine.run_job(job.id)
+
+        job.refresh_from_db()
+        session.refresh_from_db()
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready', f"Unexpected issues: {job.result_summary}")
+        # AI must NOT be called for empty-allowed files with no exports
+        self.assertNotIn("shop/migrations/__init__.py", ai_called_for)
+        self.assertNotIn("assets/.gitkeep", ai_called_for)
+        # AI MUST be called for shop/__init__.py because the plan listed exports
+        self.assertIn("shop/__init__.py", ai_called_for)
+        self.assertEqual(ProjectFile.objects.get(session=session, path="shop/__init__.py").content, "VERSION = '1.0.0'\n")
+        self.assertEqual(ProjectFile.objects.get(session=session, path="shop/migrations/__init__.py").content, "")
+
+        # 2. When AI IS called for shop/__init__.py and returns "", "```python\n```", or "# comment", it never fails
+        from generator.code_builder import CodeBuilder
+        for init_reply, expected in [("", ""), ("```python\n```", ""), ("# comment", "# comment")]:
+            with patch('llm_engine.router.LLMRouter.generate', return_value=init_reply):
+                res = CodeBuilder.generate_code_for_module("shop/__init__.py", "Django shop")
+            self.assertEqual(res, expected)
+
+    def test_mode1_normal_file_empty_once_then_good_retries_and_succeeds(self):
+        from unittest.mock import patch
+        from generator.jobs import JobExecutionEngine
+
+        session = Session.objects.create(user=self.user, title="RetryApp")
+        ProjectPlan.objects.create(
+            session=session,
+            plan_data={
+                "project_name": "RetryApp",
+                "files": [{"path": "shop/views.py", "purpose": "views", "depends_on": [], "exports": []}],
+            },
+            generation_order=["shop/views.py"],
+            version=1,
+            status="approved",
+        )
+        job = JobExecutionEngine.create_job(session=session, user=self.user, job_type='generate')
+        attempts = {"count": 0}
+
+        def _fake_llm(prompt="", purpose="", **kwargs):
+            if purpose == 'codegen':
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    return ""
+                return "def index():\n    return 'ok'\n"
+            return "{}"
+
+        with patch('llm_engine.router.LLMRouter.generate', side_effect=_fake_llm):
+            JobExecutionEngine.run_job(job.id)
+
+        job.refresh_from_db()
+        session.refresh_from_db()
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'ready')
+        pf = ProjectFile.objects.get(session=session, path="shop/views.py")
+        self.assertIn("def index", pf.content)
+        self.assertNotEqual(pf.status, 'has_issues')
+
+    def test_mode1_normal_file_always_empty_marks_has_issues_and_keeps_other_files(self):
+        from unittest.mock import patch
+        from generator.jobs import JobExecutionEngine
+
+        session = Session.objects.create(user=self.user, title="PartialApp")
+        ProjectPlan.objects.create(
+            session=session,
+            plan_data={
+                "project_name": "PartialApp",
+                "files": [
+                    {"path": "shop/models.py", "purpose": "models", "depends_on": [], "exports": []},
+                    {"path": "shop/views.py", "purpose": "views", "depends_on": [], "exports": []},
+                    {"path": "shop/utils.py", "purpose": "utils", "depends_on": [], "exports": []},
+                ],
+            },
+            generation_order=["shop/models.py", "shop/views.py", "shop/utils.py"],
+            version=1,
+            status="approved",
+        )
+        job = JobExecutionEngine.create_job(session=session, user=self.user, job_type='generate')
+        views_attempts = {"count": 0}
+
+        def _fake_llm(prompt="", purpose="", **kwargs):
+            if purpose == 'codegen':
+                first_line = prompt.splitlines()[0] if prompt else ""
+                if "`shop/views.py`" in first_line:
+                    views_attempts["count"] += 1
+                    return ""
+                if "`shop/models.py`" in first_line:
+                    return "class Product:\n    pass\n"
+                if "`shop/utils.py`" in first_line:
+                    return "def slugify(s):\n    return s.lower()\n"
+            return "{}"
+
+        with patch('llm_engine.router.LLMRouter.generate', side_effect=_fake_llm):
+            JobExecutionEngine.run_job(job.id)
+
+        job.refresh_from_db()
+        session.refresh_from_db()
+        # 1 initial attempt + 2 retries = 3 attempts
+        self.assertEqual(views_attempts["count"], 3)
+        self.assertEqual(job.status, 'succeeded')
+        self.assertEqual(session.status, 'needs_attention')
+        # Other files preserved
+        self.assertIn("class Product", ProjectFile.objects.get(session=session, path="shop/models.py").content)
+        self.assertIn("def slugify", ProjectFile.objects.get(session=session, path="shop/utils.py").content)
+        # Empty file marked has_issues
+        views_pf = ProjectFile.objects.get(session=session, path="shop/views.py")
+        self.assertEqual(views_pf.status, 'has_issues')
+        # Final message lists it and NEVER reports passed
+        self.assertIn("shop/views.py", job.result_summary)
+        self.assertNotIn("passed", job.result_summary.lower())
+        readme_pf = ProjectFile.objects.get(session=session, path="README.md")
+        self.assertNotIn("ready to run", readme_pf.content.lower())
+
+    def test_mode2_handles_empty_init_retry_and_always_empty(self):
+        from unittest.mock import patch
+        from chat.views import _generate_next_module, _complete_incremental_project
+
+        session = Session.objects.create(user=self.user, title="Mode2Empty", mode='incremental')
+        plan = ProjectPlan.objects.create(
+            session=session,
+            plan_data={
+                "project_name": "Mode2Empty",
+                "files": [
+                    {"path": "shop/migrations/__init__.py", "purpose": "mig", "depends_on": [], "exports": []},
+                    {"path": "shop/__init__.py", "purpose": "pkg", "depends_on": [], "exports": [{"name": "API"}]},
+                    {"path": "shop/models.py", "purpose": "models", "depends_on": [], "exports": []},
+                    {"path": "shop/views.py", "purpose": "views", "depends_on": [], "exports": []},
+                ],
+            },
+            generation_order=[
+                "shop/migrations/__init__.py",
+                "shop/__init__.py",
+                "shop/models.py",
+                "shop/views.py",
+            ],
+            version=1,
+            status="approved",
+        )
+        ai_calls = []
+        models_attempts = {"count": 0}
+
+        def _fake_llm(prompt="", purpose="", **kwargs):
+            if purpose == 'codegen':
+                first_line = prompt.splitlines()[0] if prompt else ""
+                for mod in plan.generation_order:
+                    if f"`{mod}`" in first_line:
+                        ai_calls.append(mod)
+                        if mod == "shop/__init__.py":
+                            return "```python\n```"
+                        if mod == "shop/models.py":
+                            models_attempts["count"] += 1
+                            return "" if models_attempts["count"] == 1 else "class Order:\n    pass\n"
+                        if mod == "shop/views.py":
+                            return ""
+            return "{}"
+
+        with patch('llm_engine.router.LLMRouter.generate', side_effect=_fake_llm):
+            # 1. shop/migrations/__init__.py -> skips AI
+            m1, _, _, _ = _generate_next_module(session, self.user, None, summary="Django shop")
+            self.assertEqual(m1, "shop/migrations/__init__.py")
+            self.assertNotIn("shop/migrations/__init__.py", ai_calls)
+
+            # 2. shop/__init__.py (with exports) -> calls AI, empty fence saved as ""
+            m2, _, _, _ = _generate_next_module(session, self.user, None, summary="Django shop")
+            self.assertEqual(m2, "shop/__init__.py")
+            self.assertIn("shop/__init__.py", ai_calls)
+            self.assertEqual(ProjectFile.objects.get(session=session, path="shop/__init__.py").content, "")
+
+            # 3. shop/models.py -> empty once, then succeeds on retry
+            m3, _, _, _ = _generate_next_module(session, self.user, None, summary="Django shop")
+            self.assertEqual(m3, "shop/models.py")
+            self.assertEqual(models_attempts["count"], 2)
+            self.assertIn("class Order", ProjectFile.objects.get(session=session, path="shop/models.py").content)
+
+            # 4. shop/views.py -> always empty, marked has_issues after 3 attempts
+            m4, _, _, msg4 = _generate_next_module(session, self.user, None, summary="Django shop")
+            self.assertEqual(m4, "shop/views.py")
+            self.assertEqual(ProjectFile.objects.get(session=session, path="shop/views.py").status, "has_issues")
+            self.assertIn("has_issues", msg4)
+
+            # 5. Final completion must report needs_attention and list shop/views.py
+            final_msg = _complete_incremental_project(session, plan, None)
+            session.refresh_from_db()
+            self.assertEqual(session.status, "needs_attention")
+            self.assertIn("shop/views.py", final_msg)
+            self.assertNotIn("passed", final_msg.lower())
+
+
+
 
 
 

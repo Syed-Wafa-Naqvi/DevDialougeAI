@@ -583,6 +583,19 @@ def _complete_incremental_project(session, plan_obj, provider_name, job=None):
     )
     if repair_res.get('status') == 'cancelled' or _is_job_cancelled(job):
         return None
+
+    empty_issue_files = list(
+        session.project_files.filter(status='has_issues').values_list('path', flat=True)
+    )
+    if empty_issue_files:
+        SessionStateMachine.transition_to(session, 'needs_attention')
+        issue_list = "\n".join(f"- `{p}`: empty reply from AI after retries" for p in empty_issue_files)
+        return (
+            f"### Incremental Generation Complete (Needs Attention)\n\n"
+            f"Some files could not be generated and were marked `has_issues`:\n{issue_list}\n\n"
+            "You can regenerate those files or download the project ZIP from the sidebar."
+        )
+
     if repair_res.get('status') in ('verified', 'verified_with_warnings'):
         SessionStateMachine.transition_to(session, 'ready')
     else:
@@ -635,29 +648,40 @@ def _generate_next_module(session, user, provider_name, summary=None, modules=No
     if _is_job_cancelled(job):
         return None, module_num, len(modules), None
 
-    code = CodeBuilder.generate_code_for_module(
+    code, had_empty_issue = CodeBuilder.generate_code_with_retries(
         current_mod,
         summary,
         all_files=modules,
         existing_files=existing_files_dict,
         provider_name=provider_name,
         session=session,
-        user=user
+        user=user,
+        plan_data=plan_obj.plan_data if plan_obj else None,
+        max_empty_retries=2,
     )
 
     if _is_job_cancelled(job):
         return None, module_num, len(modules), None
 
-    ProjectFile.objects.create(session=session, path=current_mod, content=code, status='generated')
+    file_status = 'has_issues' if had_empty_issue else 'generated'
+    ProjectFile.objects.create(session=session, path=current_mod, content=code, status=file_status)
 
     if session.status != 'generating':
         SessionStateMachine.transition_to(session, 'generating')
 
-    msg = (
-        f"### Module {module_num}/{len(modules)}: `{current_mod}`\n\n"
-        f"I have generated the code for `{current_mod}`. Inspect it in the right panel.\n\n"
-        f"Do you approve this module? (Say **yes** to move to the next module, or describe what changes you want)."
-    )
+    if had_empty_issue:
+        msg = (
+            f"### Module {module_num}/{len(modules)}: `{current_mod}` (Has Issues)\n\n"
+            f"The AI returned an empty response for `{current_mod}` after retries. "
+            f"It has been marked `has_issues` so your other generated files are preserved.\n\n"
+            f"Say **yes** to continue to the next module, or ask to regenerate `{current_mod}`."
+        )
+    else:
+        msg = (
+            f"### Module {module_num}/{len(modules)}: `{current_mod}`\n\n"
+            f"I have generated the code for `{current_mod}`. Inspect it in the right panel.\n\n"
+            f"Do you approve this module? (Say **yes** to move to the next module, or describe what changes you want)."
+        )
     return current_mod, module_num, len(modules), msg
 
 
