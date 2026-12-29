@@ -247,7 +247,6 @@ class APIKeysAndProviderSelectionTestCase(TestCase):
         self.assertEqual(getattr(settings, 'OPENAI_MODEL', None), 'gpt-6-luna')
         self.assertEqual(getattr(settings, 'DEEPSEEK_FAST_MODEL', None), 'deepseek-flash')
         self.assertEqual(getattr(settings, 'DEEPSEEK_STRONG_MODEL', None), 'deepseek-v4-pro')
-        self.assertEqual(settings.DEFAULT_CHAT_MODEL, 'gemini-3.5-flash-lite')
 
         # 2. No retired model names remain in LLM_PURPOSE_ROUTING
         retired = {'gpt-4o', 'gpt-4o-mini', 'deepseek-chat', 'deepseek-coder', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'}
@@ -278,3 +277,81 @@ class APIKeysAndProviderSelectionTestCase(TestCase):
                 p.generate_completion('hello', temperature=0.3)
                 sent_explicit = json.loads(mock_open.call_args.args[0].data.decode('utf-8'))
                 self.assertEqual(sent_explicit.get('temperature'), 0.3)
+
+    def test_issue_24_blank_model_env_vars_fall_back_to_defaults(self):
+        """Regression test (#24): blank model env vars must fall back to defaults; unused DEFAULT_CHAT_MODEL/DEFAULT_CODEGEN_MODEL removed; README updated."""
+        import subprocess
+        import sys
+        from pathlib import Path
+        from django.conf import settings
+
+        # 1. With every model env var set to blank, settings and every provider still resolve to defaults
+        env = dict(os.environ)
+        env['DJANGO_SETTINGS_MODULE'] = 'config.settings'
+        env['DEBUG'] = 'True'
+        for var in (
+            'GEMINI_FAST_MODEL',
+            'GEMINI_STRONG_MODEL',
+            'OPENAI_MODEL',
+            'ANTHROPIC_MODEL',
+            'DEEPSEEK_FAST_MODEL',
+            'DEEPSEEK_STRONG_MODEL',
+            'FREE_CHAT_MODEL',
+            'FREE_CODE_MODEL',
+        ):
+            env[var] = '   '
+
+        check_script = (
+            "import json, django; django.setup(); "
+            "from django.conf import settings; "
+            "from llm_engine.providers.gemini_provider import GeminiProvider; "
+            "from llm_engine.providers.openai_provider import OpenAIProvider; "
+            "from llm_engine.providers.claude_provider import ClaudeProvider; "
+            "from llm_engine.providers.deepseek_provider import DeepSeekProvider; "
+            "print(json.dumps({"
+            "'gemini_fast': settings.GEMINI_FAST_MODEL, "
+            "'gemini_strong': settings.GEMINI_STRONG_MODEL, "
+            "'openai': settings.OPENAI_MODEL, "
+            "'claude': settings.ANTHROPIC_MODEL, "
+            "'deepseek_fast': settings.DEEPSEEK_FAST_MODEL, "
+            "'deepseek_strong': settings.DEEPSEEK_STRONG_MODEL, "
+            "'free_chat': settings.FREE_CHAT_MODEL, "
+            "'free_code': settings.FREE_CODE_MODEL, "
+            "'p_gemini': GeminiProvider(api_key='k').model, "
+            "'p_openai': OpenAIProvider(api_key='k').model, "
+            "'p_claude': ClaudeProvider(api_key='k').model, "
+            "'p_deepseek': DeepSeekProvider(api_key='k').model, "
+            "'has_default_chat': hasattr(settings, 'DEFAULT_CHAT_MODEL'), "
+            "'has_default_codegen': hasattr(settings, 'DEFAULT_CODEGEN_MODEL')"
+            "}))"
+        )
+        proc = subprocess.run(
+            [sys.executable, '-c', check_script],
+            cwd=str(settings.BASE_DIR),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(out['gemini_fast'], 'gemini-3.5-flash-lite')
+        self.assertEqual(out['gemini_strong'], 'gemini-3.8-flash')
+        self.assertEqual(out['openai'], 'gpt-6-luna')
+        self.assertEqual(out['claude'], 'claude-sonnet-5-5')
+        self.assertEqual(out['deepseek_fast'], 'deepseek-flash')
+        self.assertEqual(out['deepseek_strong'], 'deepseek-v4-pro')
+        self.assertEqual(out['free_chat'], 'llama-3.3-70b')
+        self.assertEqual(out['free_code'], 'qwen-2.5-coder')
+        self.assertEqual(out['p_gemini'], 'gemini-3.5-flash-lite')
+        self.assertEqual(out['p_openai'], 'gpt-6-luna')
+        self.assertEqual(out['p_claude'], 'claude-sonnet-5-5')
+        self.assertEqual(out['p_deepseek'], 'deepseek-flash')
+        self.assertFalse(out['has_default_chat'])
+        self.assertFalse(out['has_default_codegen'])
+
+        # 2. README.md must not mention retired GPT-4o or Claude 3.5
+        readme = (Path(settings.BASE_DIR) / 'README.md').read_text(encoding='utf-8')
+        self.assertNotIn('GPT-4o', readme)
+        self.assertNotIn('Claude 3.5', readme)
+        self.assertIn('GPT-6 Luna', readme)
+        self.assertIn('Claude Sonnet 5.5', readme)

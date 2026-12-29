@@ -7,7 +7,7 @@ An interactive, conversation-driven specification elicitation and codebase gener
 ## 🚀 Key Features & Capabilities
 
 - **Enterprise Multi-App Architecture**: Decoupled, domain-driven Django applications (`accounts/`, `llm_engine/`, `dialogue/`, `generator/`, `chat/`, `exporter/`).
-- **Multi-Model AI Engine**: Support for **Free AI (LLaMA 3.3 / Qwen)** out-of-the-box + **Google Gemini**, **OpenAI (GPT-4o)**, **Claude 3.5**, and **DeepSeek API** via `.env` keys.
+- **Multi-Model AI Engine**: Support for **Free AI (LLaMA 3.3 / Qwen)** out-of-the-box + **Google Gemini (3.5 Flash Lite / 3.8 Flash)**, **OpenAI (GPT-6 Luna)**, **Claude Sonnet 5.5**, and **DeepSeek (V4 Pro / Flash)** via `.env` keys.
 - **Dynamic Elicitation & Dialogue Engine (Mode 1)**: Live AI-driven interviewing that adapts to developer inputs, detects conflicting constraints, calculates readiness completeness (0-100%), and synthesizes formal SRS summaries.
 - **Incremental Code Generation (Mode 2)**: Module-by-module generation with live developer feedback & module modification loops before advancing.
 - **Multi-Stack Code Generation**: Generates full production code across Python/Django, FastAPI, Node.js/Express/React, and Flask.
@@ -22,7 +22,7 @@ An interactive, conversation-driven specification elicitation and codebase gener
 ```
 DevDialougeAI/
 ├── accounts/          # User authentication, OTP verification, profiles, settings
-├── llm_engine/        # Multi-model AI router (Free AI, Gemini, GPT-4o, Claude, DeepSeek)
+├── llm_engine/        # Multi-model AI router (Free AI, Gemini, GPT-6 Luna, Claude Sonnet 5.5, DeepSeek)
 ├── dialogue/          # Requirement elicitation, ambiguity detection, completeness scoring
 ├── generator/         # Multi-stack file tree planner & code generator
 ├── chat/              # Chat sessions, interactive messaging, split-screen UI
