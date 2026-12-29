@@ -48,11 +48,13 @@ class StaticVerifier:
         Returns a dict: {'passed': bool, 'error_count': int, 'warning_count': int, 'issues': list}
         """
         issues = []
+        checked_files = set()
         py_files = {path: content for path, content in files.items() if path.endswith('.py')}
         ast_cache = {}
 
         # 1. Parse Python Syntax & Cache ASTs
         for path, content in py_files.items():
+            checked_files.add(path)
             try:
                 ast_tree = ast.parse(content, filename=path)
                 ast_cache[path] = ast_tree
@@ -96,9 +98,21 @@ class StaticVerifier:
         rust_issues = cls._verify_rust_project(files)
         issues.extend(rust_issues)
 
-        # 9. C / C++ Project Checks
+        # 9. C / C++ Project Checks (keeps bracket balance as-is)
         c_issues = cls._verify_c_cpp_project(files)
         issues.extend(c_issues)
+        for path in files:
+            if path.endswith(('.c', '.cpp', '.cc', '.cxx', '.h', '.hpp', '.hxx', '.json')):
+                checked_files.add(path)
+
+        # 9b. Tree-Sitter Syntax Checks across JS/TS/JSX/TSX, Dart, Go, Rust,
+        # Java, Kotlin, Swift, C#, PHP, Ruby, Vue, Svelte, and CSS
+        from generator.syntax_checker import TreeSitterSyntaxChecker
+        ts_result = TreeSitterSyntaxChecker.check_files(files)
+        issues.extend(ts_result['issues'])
+        checked_files.update(ts_result['checked_files'])
+        unchecked_files = ts_result['unchecked_files']
+        unchecked_languages = ts_result['unchecked_languages']
 
         # 10. Universal Runner Script Checks
         runner_issues = cls._verify_runner_scripts(files)
@@ -123,7 +137,10 @@ class StaticVerifier:
             'passed': error_count == 0,
             'error_count': error_count,
             'warning_count': warning_count,
-            'issues': issues
+            'issues': issues,
+            'checked_files': sorted(checked_files),
+            'unchecked_files': unchecked_files,
+            'unchecked_languages': unchecked_languages,
         }
 
     @classmethod
@@ -865,11 +882,7 @@ class StaticVerifier:
         import_pattern = re.compile(r'''(?:import\s+(?:[\w*\s{},]*\s+from\s+)?['"]([^'"]+)['"]|require\s*\(\s*['"]([^'"]+)['"]\s*\))''')
 
         for file_path, content in js_files.items():
-            # Bracket balance
-            b_issues = cls._verify_bracket_balance(file_path, content, lang_type='c_like')
-            issues.extend(b_issues)
-
-            # Check imports / requires
+            # Check imports / requires (syntax is checked by TreeSitterSyntaxChecker)
             file_dir = os.path.dirname(file_path)
             for line_idx, line in enumerate(content.splitlines()):
                 line_str = line.strip()
@@ -948,11 +961,7 @@ class StaticVerifier:
         has_main_func = False
 
         for file_path, content in go_files.items():
-            # Bracket balance
-            b_issues = cls._verify_bracket_balance(file_path, content, lang_type='c_like')
-            issues.extend(b_issues)
-
-            # Find package declaration
+            # Find package declaration (syntax is checked by TreeSitterSyntaxChecker)
             pkg_name = None
             for line_idx, line in enumerate(content.splitlines()):
                 line_str = line.strip()
@@ -1040,10 +1049,6 @@ class StaticVerifier:
         mod_pattern = re.compile(r'^\s*mod\s+([a-zA-Z0-9_]+)\s*;', re.MULTILINE)
 
         for file_path, content in rs_files.items():
-            # Bracket balance
-            b_issues = cls._verify_bracket_balance(file_path, content, lang_type='c_like')
-            issues.extend(b_issues)
-
             if file_path in ('src/main.rs', 'main.rs'):
                 if re.search(r'\bfn\s+main\s*\(\s*\)', content):
                     has_main_fn = True

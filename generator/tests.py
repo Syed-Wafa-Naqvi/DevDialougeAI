@@ -1090,7 +1090,7 @@ class CodeGenerationRobustnessTestCase(TestCase):
         }
         res = StaticVerifier.verify_project(bad_bracket_files)
         self.assertFalse(res['passed'])
-        self.assertTrue(any(i['check'] in ('bracket_mismatch', 'unclosed_bracket') for i in res['issues']))
+        self.assertTrue(any(i['check'] == 'syntax' for i in res['issues']))
 
     def test_static_verifier_javascript_unresolved_import(self):
         from generator.verifier import StaticVerifier
@@ -1437,6 +1437,198 @@ class CodeBuilderExtractionTestCase(TestCase):
             result = CodeBuilder.generate_code_for_module('src/greet.js', 'Greet helper')
 
         self.assertEqual(result, inner_js)
+
+
+class TreeSitterSyntaxCheckerTestCase(TestCase):
+    """Comprehensive tests for Issue #26 tree-sitter syntax checker across all supported languages."""
+
+    def tearDown(self):
+        from generator.syntax_checker import TreeSitterSyntaxChecker
+        TreeSitterSyntaxChecker.reset_cache()
+
+    def test_all_languages_valid_and_broken_samples(self):
+        from generator.verifier import StaticVerifier
+
+        samples = [
+            (
+                'javascript',
+                'src/app.js',
+                "const re = /['\"(]/;\nexport function greet(name) { return `Hello ${name}`; }\n",
+                "export function greet(name) { return (1 + ; }\n",
+            ),
+            (
+                'jsx',
+                'src/Card.jsx',
+                "export function Card() {\n  return <div>Don't worry: https://a.com</div>;\n}\n",
+                "export function Card() {\n  return <div><span></div>;\n}\n",
+            ),
+            (
+                'typescript',
+                'src/types.ts',
+                "export interface User { id: number; name: string; }\nexport const u: User = { id: 1, name: 'Ada' };\n",
+                "export interface User { id: number; name: ; }\n",
+            ),
+            (
+                'tsx',
+                'src/View.tsx',
+                "export const View = ({ msg }: { msg: string }) => <p>Don't worry: https://a.com {msg}</p>;\n",
+                "export const View = ({ msg }: { msg: string }) => <p>{msg</p>;\n",
+            ),
+            (
+                'rust',
+                'src/lib.rs',
+                "pub fn first<'a>(s: &'a str) -> &'a str { s }\n",
+                "pub fn first<'a>(s: &'a str) -> &'a str { let x = ; }\n",
+            ),
+            (
+                'go',
+                'main.go',
+                'package main\n\nimport "fmt"\n\nfunc main() {\n\tp := `C:\\`\n\tfmt.Println(p)\n}\n',
+                'package main\n\nfunc main() {\n\tx := (\n}\n',
+            ),
+            (
+                'java',
+                'src/Main.java',
+                'public class Main {\n    static String block = """\n        Hello "world"\n        """;\n    public static void main(String[] args) {}\n}\n',
+                'public class Main {\n    public static void main(String[] args) {\n        int x = ;\n    }\n}\n',
+            ),
+            (
+                'kotlin',
+                'src/Main.kt',
+                'val msg = """\n    Don\'t worry about "quotes"\n""".trimIndent()\nfun main() { println(msg) }\n',
+                'fun main() {\n    val x = (\n}\n',
+            ),
+            (
+                'swift',
+                'Sources/main.swift',
+                'func greet(name: String) -> String {\n    return "Hello, \\(name)"\n}\n',
+                'func greet(name: String) -> String {\n    return (\n}\n',
+            ),
+            (
+                'c_sharp',
+                'Program.cs',
+                'class Program {\n    static string path = @"C:\\";\n    static void Main() { System.Console.WriteLine(path); }\n}\n',
+                'class Program {\n    static void Main() {\n        int x = ;\n    }\n}\n',
+            ),
+            (
+                'php',
+                'index.php',
+                "<?php\n$text = <<<EOT\nHello \"world\" (unbalanced 'quote\nEOT;\necho $text;\n",
+                "<?php\nfunction broken( {\n    echo 1;\n}\n",
+            ),
+            (
+                'ruby',
+                'app.rb',
+                "def greet(name)\n  \"Hello, #{name}\"\nend\n",
+                "def greet(name\n  puts name\n",
+            ),
+            (
+                'dart',
+                'lib/main.dart',
+                "void main() {\n  final s = '''it's fine''';\n  print(s);\n}\n",
+                "void main() {\n  final s = 'missing brace';\n",
+            ),
+            (
+                'vue',
+                'src/App.vue',
+                "<template>\n  <div>Don't worry</div>\n</template>\n<script lang=\"ts\">\nconst count: number = 1;\nexport default { count };\n</script>\n",
+                "<template>\n  <div>Hi</div>\n</template>\n<script lang=\"ts\">\nconst count: number = ;\n</script>\n",
+            ),
+            (
+                'svelte',
+                'src/App.svelte',
+                "<script>\n  let name = \"world\";\n</script>\n<h1>Hello {name}!</h1>\n",
+                "<script>\n  let name = ;\n</script>\n<h1>Hello</h1>\n",
+            ),
+        ]
+
+        for label, path, valid_code, broken_code in samples:
+            valid_res = StaticVerifier.verify_project({path: valid_code})
+            valid_syntax_errors = [i for i in valid_res['issues'] if i['check'] == 'syntax' and i['severity'] == 'error']
+            self.assertEqual(
+                valid_syntax_errors,
+                [],
+                f"Expected 0 syntax errors for valid {label} ({path}), got: {valid_syntax_errors}",
+            )
+            self.assertIn(path, valid_res['checked_files'], f"Expected {path} in checked_files for {label}")
+
+            broken_res = StaticVerifier.verify_project({path: broken_code})
+            broken_syntax_errors = [i for i in broken_res['issues'] if i['check'] == 'syntax' and i['severity'] == 'error']
+            self.assertTrue(
+                len(broken_syntax_errors) >= 1,
+                f"Expected >=1 syntax error for broken {label} ({path}), got: {broken_res['issues']}",
+            )
+            self.assertFalse(broken_res['passed'])
+
+        # Vue original line number check: error on line 5 of the .vue file
+        vue_broken = (
+            "<template>\n"
+            "  <div>Hi</div>\n"
+            "</template>\n"
+            "<script lang=\"ts\">\n"
+            "const count: number = ;\n"
+            "</script>\n"
+        )
+        vue_res = StaticVerifier.verify_project({'src/LineTest.vue': vue_broken})
+        vue_errs = [i for i in vue_res['issues'] if i['check'] == 'syntax']
+        self.assertTrue(vue_errs)
+        self.assertEqual(vue_errs[0]['line'], 5)
+
+    def test_css_warnings_and_skipped_blade_scss_html_and_max_5_cap(self):
+        from generator.verifier import StaticVerifier
+
+        # 1. Valid CSS -> 0 issues; broken CSS -> warning (NOT error, so passed=True)
+        ok_css = StaticVerifier.verify_project({'styles.css': "body { color: #111; margin: 0; }\n"})
+        self.assertEqual(ok_css['issues'], [])
+        self.assertIn('styles.css', ok_css['checked_files'])
+
+        bad_css = StaticVerifier.verify_project({'styles.css': "body { color: ; ; ; {{{ }\n"})
+        css_warns = [i for i in bad_css['issues'] if i['check'] == 'syntax' and i['severity'] == 'warning']
+        css_errs = [i for i in bad_css['issues'] if i['check'] == 'syntax' and i['severity'] == 'error']
+        self.assertTrue(css_warns, f"Expected CSS syntax warning, got: {bad_css['issues']}")
+        self.assertEqual(css_errs, [])
+        self.assertTrue(bad_css['passed'])
+
+        # 2. Blade, SCSS, and HTML must be skipped (not checked)
+        skipped_files = {
+            'views/home.blade.php': "@extends('layout')\n@section('content') {{{ broken @endsection\n",
+            'styles/app.scss': "$primary: #333; .a { &:hover { color: $primary; }\n",
+            'index.html': "<div><span>unclosed\n",
+        }
+        skip_res = StaticVerifier.verify_project(skipped_files)
+        self.assertEqual([i for i in skip_res['issues'] if i['check'] == 'syntax'], [])
+        for p in skipped_files:
+            self.assertNotIn(p, skip_res['checked_files'])
+
+        # 3. Cap at max 5 syntax errors per file
+        many_errors_js = "\n".join([f"const x{i} = ;" for i in range(12)]) + "\n"
+        cap_res = StaticVerifier.verify_project({'many.js': many_errors_js})
+        syntax_errs = [i for i in cap_res['issues'] if i['check'] == 'syntax']
+        self.assertLessEqual(len(syntax_errs), 5)
+        self.assertGreaterEqual(len(syntax_errs), 1)
+
+    def test_missing_grammar_logs_warning_and_marks_not_checked(self):
+        from unittest.mock import patch
+        from generator.syntax_checker import TreeSitterSyntaxChecker
+        from generator.verifier import StaticVerifier
+
+        TreeSitterSyntaxChecker.reset_cache()
+        real_import = __import__('importlib').import_module
+
+        def fake_import(name, *args, **kwargs):
+            if name == 'tree_sitter_ruby':
+                raise ImportError("No module named 'tree_sitter_ruby'")
+            return real_import(name, *args, **kwargs)
+
+        with patch('generator.syntax_checker.importlib.import_module', side_effect=fake_import):
+            with self.assertLogs('generator.syntax_checker', level='WARNING') as cm:
+                res = StaticVerifier.verify_project({'app.rb': "def broken(\n"})
+
+        self.assertTrue(any('ruby' in ln.lower() for ln in cm.output))
+        self.assertIn('ruby', res['unchecked_languages'])
+        self.assertIn('not checked', res['unchecked_languages']['ruby'])
+        self.assertIn('app.rb', res['unchecked_files'])
+        self.assertNotIn('app.rb', res['checked_files'])
 
 
 
