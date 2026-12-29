@@ -134,6 +134,9 @@ class LLMRouter:
 
         start_time = time.time()
         provider = cls.get_provider(provider_name=provider_name, purpose=purpose, user=user)
+        call_timeout = 45 if purpose == 'self_healing' else None
+        if call_timeout is not None:
+            provider.timeout = call_timeout
         p_name = getattr(provider, 'provider_name', None) or (provider_name or 'free').lower()
         m_name = getattr(provider, 'model', getattr(provider, 'model_name', 'default'))
 
@@ -149,6 +152,7 @@ class LLMRouter:
 
         try:
             result = provider.generate_completion(prompt=prompt, system_prompt=system_prompt)
+            m_name = getattr(provider, 'last_model_used', None) or m_name
         except Exception as e:
             err_msg = str(e)[:500]
             fallback_used = True
@@ -164,9 +168,12 @@ class LLMRouter:
             if not isinstance(provider, GeminiProvider) and gemini_key:
                 try:
                     gem_fallback = GeminiProvider(api_key=gemini_key)
+                    if call_timeout is not None:
+                        gem_fallback.timeout = call_timeout
                     result = gem_fallback.generate_completion(prompt=prompt, system_prompt=system_prompt)
                     if result:
                         p_name = "gemini_fallback"
+                        m_name = getattr(gem_fallback, 'last_model_used', None) or gem_fallback.model
                 except Exception as e_gem:
                     err_msg += f" | Gemini fallback error: {str(e_gem)[:200]}"
 
@@ -174,9 +181,12 @@ class LLMRouter:
             if not result and not isinstance(provider, FreeAIProvider):
                 try:
                     free_fallback = FreeAIProvider()
+                    if call_timeout is not None:
+                        free_fallback.timeout = call_timeout
                     result = free_fallback.generate_completion(prompt=prompt, system_prompt=system_prompt)
                     if result:
                         p_name = "free_fallback"
+                        m_name = getattr(free_fallback, 'last_model_used', None) or free_fallback.model
                 except Exception as e_free:
                     err_msg += f" | FreeAI fallback error: {str(e_free)[:200]}"
 
@@ -185,6 +195,7 @@ class LLMRouter:
                 if getattr(settings, 'USE_MOCK_LLM', False):
                     fallback = MockProvider()
                     p_name = "mock_fallback"
+                    m_name = getattr(fallback, 'model', 'mock-v1')
                     result = fallback.generate_completion(prompt=prompt, system_prompt=system_prompt)
                 else:
                     success = False

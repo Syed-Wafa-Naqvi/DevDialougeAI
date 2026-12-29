@@ -38,9 +38,11 @@ class ClaudeProvider(BaseLLMProvider):
             payload["system"] = system_prompt
 
         req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
+        req_timeout = self.timeout or 240
         try:
-            with urllib.request.urlopen(req, timeout=240) as resp:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
+                self.last_model_used = api_model
         except urllib.error.HTTPError as e:
             try:
                 err_data = json.loads(e.read().decode('utf-8'))

@@ -35,9 +35,11 @@ class OpenAIProvider(BaseLLMProvider):
             payload["temperature"] = temperature
 
         req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
+        req_timeout = self.timeout or 120
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
+                self.last_model_used = self.model
                 return data['choices'][0]['message']['content'].strip()
         except Exception as e:
             raise RuntimeError(f"OpenAI API Error: {str(e)}")

@@ -355,3 +355,83 @@ class APIKeysAndProviderSelectionTestCase(TestCase):
         self.assertNotIn('Claude 3.5', readme)
         self.assertIn('GPT-6 Luna', readme)
         self.assertIn('Claude Sonnet 5.5', readme)
+
+    @override_settings(USE_MOCK_LLM=False)
+    def test_issue_25_gemini_timeout_fallback_logs_actual_model_and_self_healing_uses_45s_timeout(self):
+        """Regression test (#25): when first Gemini model times out, warning is logged (without key), second model's name is logged in router & LLMCallLog, and self_healing uses 45s timeout."""
+        from llm_engine.models import LLMCallLog
+
+        secret_key = 'secret-gem-key-do-not-log-999'
+        clean_env = {
+            'GEMINI_API_KEY': secret_key,
+            'OPENAI_API_KEY': '',
+            'ANTHROPIC_API_KEY': '',
+            'CLAUDE_API_KEY': '',
+            'DEEPSEEK_API_KEY': '',
+        }
+
+        call_timeouts = []
+
+        def fake_urlopen(req, timeout=None):
+            call_timeouts.append(timeout)
+            if 'gemini-3.8-flash' in req.full_url:
+                raise TimeoutError(f"timed out using {secret_key}")
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps({
+                "candidates": [{"content": {"parts": [{"text": "fallback-model-reply"}]}}]
+            }).encode('utf-8')
+            mock_resp.__enter__.return_value = mock_resp
+            mock_resp.__exit__.return_value = False
+            return mock_resp
+
+        # 1. codegen uses 120s timeout; first model times out, second answers and is logged
+        with patch.dict(os.environ, clean_env), \
+             patch('urllib.request.urlopen', side_effect=fake_urlopen), \
+             self.assertLogs('llm_engine', level='INFO') as log_cm:
+            out = LLMRouter.generate('generate code', purpose='codegen')
+
+        self.assertEqual(out, 'fallback-model-reply')
+        self.assertEqual(call_timeouts, [120, 120])
+
+        all_logs = "\n".join(log_cm.output)
+        self.assertNotIn(secret_key, all_logs)
+        self.assertTrue(
+            any('WARNING' in ln and 'gemini-3.8-flash' in ln for ln in log_cm.output),
+            f"Expected WARNING log for failed gemini-3.8-flash, got: {log_cm.output}",
+        )
+        success_logs = [ln for ln in log_cm.output if 'LLM CALL SUCCESS' in ln]
+        self.assertTrue(success_logs)
+        self.assertIn('gemini-3.5-flash-lite', success_logs[-1])
+
+        log_row = LLMCallLog.objects.order_by('-id').first()
+        self.assertIsNotNone(log_row)
+        self.assertEqual(log_row.model_id, 'gemini-3.5-flash-lite')
+
+        # 2. self_healing uses 45-second timeout per model
+        sh_timeouts = []
+
+        def fake_urlopen_ok(req, timeout=None):
+            sh_timeouts.append(timeout)
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps({
+                "candidates": [{"content": {"parts": [{"text": "{}"}]}}]
+            }).encode('utf-8')
+            mock_resp.__enter__.return_value = mock_resp
+            mock_resp.__exit__.return_value = False
+            return mock_resp
+
+        with patch.dict(os.environ, clean_env), \
+             patch('urllib.request.urlopen', side_effect=fake_urlopen_ok):
+            LLMRouter.generate('fix bug', purpose='self_healing')
+
+        self.assertEqual(sh_timeouts, [45])
+
+        # 3. Router Gemini fallback records the Gemini model_id, not the failed Claude model_id
+        with patch.dict(os.environ, {**clean_env, 'ANTHROPIC_API_KEY': 'fake-claude-key'}), \
+             patch('llm_engine.providers.claude_provider.ClaudeProvider.generate_completion', side_effect=RuntimeError('claude error')), \
+             patch('urllib.request.urlopen', side_effect=fake_urlopen_ok):
+            LLMRouter.generate('hello', provider_name='claude', purpose='chat')
+
+        fb_row = LLMCallLog.objects.order_by('-id').first()
+        self.assertEqual(fb_row.provider, 'gemini_fallback')
+        self.assertEqual(fb_row.model_id, 'gemini-3.5-flash-lite')

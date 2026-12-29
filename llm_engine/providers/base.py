@@ -4,6 +4,8 @@ class BaseLLMProvider(ABC):
     def __init__(self, api_key: str = None, model: str = None, provider_name: str = None):
         self.api_key = api_key
         self.model = model
+        self.last_model_used = model
+        self.timeout = None
         self.provider_name = provider_name or self.__class__.__name__.lower().replace('provider', '')
 
     @abstractmethod
