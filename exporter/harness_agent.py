@@ -259,23 +259,197 @@ class AIHarnessPackager:
         return {}
 
     @classmethod
+    def detect_stack(cls, files: dict) -> str:
+        """
+        Detects the primary framework/language stack from project files.
+        Specific frameworks are checked before generic languages so e.g. a Laravel
+        project containing JS assets is detected as 'laravel', not 'node'.
+        """
+        paths = list(files.keys())
+        lower_paths = {p.lower() for p in paths}
+        basenames = {p.rsplit('/', 1)[-1].lower() for p in paths}
+
+        def _content_contains(path_match_fn, needle: str) -> bool:
+            for p, c in files.items():
+                if path_match_fn(p) and needle in (c or ''):
+                    return True
+            return False
+
+        # 1. Flutter / Dart
+        if 'pubspec.yaml' in lower_paths or any(p.endswith('.dart') for p in lower_paths):
+            return 'flutter'
+
+        # 2. Laravel (before PHP and Node)
+        if (
+            'artisan' in basenames
+            or any(p.endswith('.blade.php') for p in lower_paths)
+            or _content_contains(lambda p: p.lower().endswith('composer.json'), 'laravel/framework')
+            or ('routes/web.php' in lower_paths or 'routes/api.php' in lower_paths)
+        ):
+            return 'laravel'
+
+        # 3. Ruby on Rails (before Ruby and Node)
+        if (
+            'bin/rails' in lower_paths
+            or _content_contains(lambda p: p.rsplit('/', 1)[-1].lower() == 'gemfile', 'rails')
+            or ('config/routes.rb' in lower_paths and any(p.startswith('app/controllers/') for p in lower_paths))
+        ):
+            return 'rails'
+
+        # 4. Django (before generic Python and Node)
+        if (
+            'manage.py' in basenames
+            or (
+                any(p.endswith('settings.py') for p in lower_paths)
+                and any(p.endswith('urls.py') for p in lower_paths)
+            )
+            or _content_contains(lambda p: p.lower().endswith('.py'), 'from django')
+            or _content_contains(lambda p: p.lower().endswith('.py'), 'import django')
+        ):
+            return 'django'
+
+        # 5. Android Kotlin (before generic Spring/Java/Gradle)
+        has_android_manifest = any(p.endswith('androidmanifest.xml') for p in lower_paths)
+        has_android_gradle = _content_contains(
+            lambda p: p.lower().endswith(('build.gradle', 'build.gradle.kts')),
+            'com.android.application',
+        )
+        if has_android_manifest or has_android_gradle:
+            return 'android_kotlin'
+
+        # 6. iOS Swift
+        if (
+            any(p.endswith('.swift') for p in lower_paths)
+            or any(p.endswith('.pbxproj') for p in lower_paths)
+            or (
+                'project.yml' in lower_paths
+                and _content_contains(lambda p: p.lower() == 'project.yml', 'iOS')
+            )
+        ):
+            return 'ios_swift'
+
+        # 7. .NET / C#
+        if any(p.endswith(('.csproj', '.sln', '.cs')) for p in lower_paths):
+            return 'dotnet'
+
+        # 8. Spring / Java / Gradle / Maven
+        if (
+            'pom.xml' in basenames
+            or any(p.endswith(('build.gradle', 'build.gradle.kts')) for p in lower_paths)
+            or any(p.endswith('.java') for p in lower_paths)
+        ):
+            return 'spring_java'
+
+        # 9. Plain PHP
+        if 'composer.json' in basenames or any(p.endswith('.php') for p in lower_paths):
+            return 'php'
+
+        # 10. Plain Ruby
+        if 'gemfile' in basenames or any(p.endswith('.rb') for p in lower_paths):
+            return 'ruby'
+
+        # 11. Go
+        if 'go.mod' in basenames or any(p.endswith('.go') for p in lower_paths):
+            return 'go'
+
+        # 12. Rust
+        if 'cargo.toml' in basenames or any(p.endswith('.rs') for p in lower_paths):
+            return 'rust'
+
+        # 13. C / C++
+        if any(p.endswith(('.c', '.cpp', '.cc', '.cxx', '.h', '.hpp', '.hxx')) for p in lower_paths):
+            return 'c_cpp'
+
+        # 14. Python (Flask / FastAPI / plain Python)
+        if any(p.endswith('.py') for p in lower_paths):
+            return 'python'
+
+        # 15. Node.js / JS / TS / React / Vue / Svelte
+        if (
+            'package.json' in basenames
+            or any(p.endswith(('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.vue', '.svelte')) for p in lower_paths)
+        ):
+            return 'node'
+
+        # 16. Static HTML
+        if any(p.endswith(('.html', '.htm')) for p in lower_paths):
+            return 'static_html'
+
+        return 'unknown'
+
+    @classmethod
+    def _find_python_entry(cls, all_files: dict):
+        """Returns (run_cmd_unix, run_cmd_win, entry_description) for a non-Django Python project."""
+        py_files = sorted(p for p in all_files if p.endswith('.py'))
+
+        # Check FastAPI first
+        for p in py_files:
+            content = all_files.get(p, '') or ''
+            if 'FastAPI(' in content:
+                mod = p[:-3].replace('/', '.')
+                return f"uvicorn {mod}:app --reload --host 127.0.0.1 --port 8000", f"uvicorn {mod}:app --reload --host 127.0.0.1 --port 8000", p
+
+        # Check Flask next
+        for p in py_files:
+            content = all_files.get(p, '') or ''
+            if 'Flask(' in content:
+                return f"python {p}", f"python {p}", p
+
+        # Prefer conventional entry files that actually exist
+        preferred = ('app.py', 'main.py', 'server.py', 'run.py', 'index.py', 'cli.py')
+        for cand in preferred:
+            if cand in all_files:
+                return f"python {cand}", f"python {cand}", cand
+        for cand in preferred:
+            for p in py_files:
+                if p.endswith('/' + cand):
+                    return f"python {p}", f"python {p}", p
+
+        entry = py_files[0] if py_files else 'main.py'
+        return f"python {entry}", f"python {entry}", entry
+
+    @classmethod
+    def _find_node_script(cls, all_files: dict) -> str:
+        """Returns 'npm start' if scripts.start exists, otherwise 'npm run dev' if scripts.dev exists."""
+        pkg_raw = all_files.get('package.json', '')
+        if pkg_raw:
+            try:
+                pkg = json.loads(pkg_raw)
+                scripts = pkg.get('scripts', {}) if isinstance(pkg, dict) else {}
+                if isinstance(scripts, dict):
+                    if 'start' in scripts:
+                        return 'npm start'
+                    if 'dev' in scripts:
+                        return 'npm run dev'
+            except Exception:
+                pass
+        return 'npm start'
+
+    @classmethod
+    def _find_java_main_class(cls, all_files: dict) -> str:
+        java_files = sorted(p for p in all_files if p.endswith('.java'))
+        for p in java_files:
+            content = all_files.get(p, '') or ''
+            if 'public static void main' in content:
+                pkg_m = re.search(r'^\s*package\s+([a-zA-Z0-9_.]+)\s*;', content, re.MULTILINE)
+                cls_name = p.rsplit('/', 1)[-1][:-5]
+                return f"{pkg_m.group(1)}.{cls_name}" if pkg_m else cls_name
+        if java_files:
+            return java_files[0].rsplit('/', 1)[-1][:-5]
+        return 'Main'
+
+    @classmethod
     def _apply_fallback_harness(cls, existing_files: dict, new_files: dict, project_name: str):
         """
-        Guarantees that every downloaded project has turnkey runners and manifests
-        even if the AI call times out or is in mock mode.
+        Guarantees that every downloaded project has stack-appropriate runners,
+        .gitignore, and README without ever overwriting generated project files.
         """
         all_files = {**existing_files, **new_files}
         display_title = project_name.replace('_', ' ')
+        stack = cls.detect_stack(all_files)
 
-        # Detect primary language based on file extensions
-        has_dart = any(p.endswith('.dart') for p in all_files) or "pubspec.yaml" in all_files
-        has_js = any(p.endswith(('.js', '.jsx', '.ts', '.tsx', '.mjs')) for p in all_files)
-        has_py = any(p.endswith('.py') for p in all_files)
-        has_go = any(p.endswith('.go') for p in all_files)
-        has_rust = any(p.endswith('.rs') for p in all_files)
-
-        # 0. Flutter / Dart
-        if has_dart:
+        # 0. Flutter / Dart (keep existing behaviour)
+        if stack == 'flutter':
             clean_proj_name = re.sub(r'[^a-zA-Z0-9_]', '_', project_name.lower()).strip('_') or 'flutter_app'
             if "pubspec.yaml" not in all_files:
                 new_files["pubspec.yaml"] = (
@@ -399,7 +573,6 @@ class AIHarnessPackager:
                     "    call flutter run -d chrome || call flutter run\n"
                     ")\n"
                 )
-            # Guarantee placeholder files for any declared assets in pubspec.yaml
             pubspec_content = all_files.get("pubspec.yaml", "") or new_files.get("pubspec.yaml", "")
             if pubspec_content:
                 for line in pubspec_content.splitlines():
@@ -411,79 +584,134 @@ class AIHarnessPackager:
                             new_files[gitkeep_path] = ""
             if ".gitignore" not in all_files:
                 new_files[".gitignore"] = (
-                    ".dart_tool/\n"
-                    ".packages\n"
-                    "build/\n"
-                    ".pub/\n"
-                    "*.lock\n"
-                    ".flutter-plugins\n"
-                    ".flutter-plugins-dependencies\n"
+                    ".dart_tool/\n.packages\nbuild/\n.pub/\n*.lock\n"
+                    ".flutter-plugins\n.flutter-plugins-dependencies\n"
                 )
 
-
-        # 1. Node.js / JavaScript / TypeScript
-        elif has_js and not has_py:
-            if "package.json" not in all_files:
-                new_files["package.json"] = json.dumps({
-                    "name": project_name.lower(),
-                    "version": "1.0.0",
-                    "description": f"{display_title} generated by DevDialogue AI",
-                    "main": "server.js" if "server.js" in all_files else "index.js",
-                    "scripts": {
-                        "start": "node server.js" if "server.js" in all_files else "node index.js",
-                        "dev": "nodemon server.js" if "server.js" in all_files else "node index.js"
-                    },
-                    "dependencies": {
-                        "express": "^4.19.2",
-                        "cors": "^2.8.5"
-                    }
-                }, indent=2)
+        # 1. Laravel
+        elif stack == 'laravel':
             if "run.sh" not in all_files:
                 new_files["run.sh"] = (
-                    "#!/usr/bin/env bash\nset -e\n"
-                    f"echo 'Starting {display_title}...'\n"
-                    "npm install\n"
-                    "npm start\n"
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Starting Laravel Project: {display_title}...'\n"
+                    "if ! command -v php >/dev/null 2>&1; then\n"
+                    "    echo '[ERROR] PHP is not installed. Install PHP 8.2+ from https://www.php.net/downloads'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "if ! command -v composer >/dev/null 2>&1; then\n"
+                    "    echo '[ERROR] Composer is not installed. Install Composer from https://getcomposer.org/download/'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "if [ ! -f \"artisan\" ]; then\n"
+                    "    echo 'Creating official Laravel skeleton in temporary directory and copying missing files...'\n"
+                    "    TMP_SKEL=\"$(mktemp -d)\"\n"
+                    "    trap 'rm -rf \"$TMP_SKEL\"' EXIT\n"
+                    "    composer create-project laravel/laravel \"$TMP_SKEL\" --no-interaction --prefer-dist\n"
+                    "    (cd \"$TMP_SKEL\" && find . -mindepth 1 | while read -r item; do\n"
+                    "        rel=\"${item#./}\"\n"
+                    "        if [ -d \"$item\" ]; then\n"
+                    "            mkdir -p \"$OLDPWD/$rel\"\n"
+                    "        elif [ ! -e \"$OLDPWD/$rel\" ]; then\n"
+                    "            mkdir -p \"$(dirname \"$OLDPWD/$rel\")\"\n"
+                    "            cp -p \"$item\" \"$OLDPWD/$rel\"\n"
+                    "        fi\n"
+                    "    done)\n"
+                    "fi\n"
+                    "composer install --no-interaction\n"
+                    "if [ ! -f \".env\" ] && [ -f \".env.example\" ]; then\n"
+                    "    cp .env.example .env\n"
+                    "fi\n"
+                    "php artisan key:generate --force\n"
+                    "php artisan migrate --force\n"
+                    "php artisan serve\n"
                 )
             if "run.bat" not in all_files:
-                new_files["run.bat"] = f"@echo off\necho Starting {display_title}...\ncall npm install\ncall npm start\npause\n"
-            if ".gitignore" not in all_files:
-                new_files[".gitignore"] = "node_modules/\n.env\n*.log\n.DS_Store\n"
-
-        # 2. Go
-        elif has_go:
-            if "go.mod" not in all_files:
-                new_files["go.mod"] = f"module {project_name.lower()}\n\ngo 1.22\n"
-            if "run.sh" not in all_files:
-                new_files["run.sh"] = f"#!/usr/bin/env bash\nset -e\necho 'Starting {display_title}...'\ngo run .\n"
-            if "run.bat" not in all_files:
-                new_files["run.bat"] = f"@echo off\necho Starting {display_title}...\ngo run .\npause\n"
-            if ".gitignore" not in all_files:
-                new_files[".gitignore"] = "*.exe\n*.exe~\n*.dll\n*.so\n*.dylib\n"
-
-        # 3. Rust
-        elif has_rust:
-            if "Cargo.toml" not in all_files:
-                new_files["Cargo.toml"] = (
-                    f"[package]\nname = \"{project_name.lower()}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n"
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Starting Laravel Project: {display_title}...\n"
+                    "where php >nul 2>nul || (echo [ERROR] PHP not found. Install PHP from https://www.php.net/downloads & pause & exit /b 1)\n"
+                    "where composer >nul 2>nul || (echo [ERROR] Composer not found. Install Composer from https://getcomposer.org/download/ & pause & exit /b 1)\n"
+                    "if not exist artisan (\n"
+                    "    echo Creating Laravel skeleton in temp directory...\n"
+                    "    set \"TMP_SKEL=%TEMP%\\laravel_skel_%RANDOM%\"\n"
+                    "    call composer create-project laravel/laravel \"%TMP_SKEL%\" --no-interaction --prefer-dist\n"
+                    "    robocopy \"%TMP_SKEL%\" \".\" /E /XC /XN /XO >nul\n"
+                    "    rmdir /s /q \"%TMP_SKEL%\"\n"
+                    ")\n"
+                    "call composer install --no-interaction\n"
+                    "if not exist .env if exist .env.example copy .env.example .env\n"
+                    "php artisan key:generate --force\n"
+                    "php artisan migrate --force\n"
+                    "php artisan serve\n"
+                    "pause\n"
                 )
-            if "run.sh" not in all_files:
-                new_files["run.sh"] = f"#!/usr/bin/env bash\nset -e\necho 'Starting {display_title}...'\ncargo run\n"
-            if "run.bat" not in all_files:
-                new_files["run.bat"] = f"@echo off\necho Starting {display_title}...\ncargo run\npause\n"
             if ".gitignore" not in all_files:
-                new_files[".gitignore"] = "target/\nCargo.lock\n"
+                new_files[".gitignore"] = "/vendor/\n/node_modules/\n.env\n/storage/*.key\n/public/build/\n/public/hot\n*.log\n"
 
-        # 4. Python (Django / FastAPI / Flask / General)
-        else:
+        # 2. Ruby on Rails
+        elif stack == 'rails':
+            if "run.sh" not in all_files:
+                new_files["run.sh"] = (
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Starting Rails Project: {display_title}...'\n"
+                    "if ! command -v ruby >/dev/null 2>&1; then\n"
+                    "    echo '[ERROR] Ruby is not installed. Install Ruby from https://www.ruby-lang.org/en/downloads/'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "if ! command -v bundle >/dev/null 2>&1; then\n"
+                    "    echo '[ERROR] Bundler is not installed. Run: gem install bundler'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "if [ ! -f \"bin/rails\" ]; then\n"
+                    "    if ! command -v rails >/dev/null 2>&1; then\n"
+                    "        echo '[ERROR] Rails CLI is not installed. Run: gem install rails'\n"
+                    "        exit 1\n"
+                    "    fi\n"
+                    "    echo 'Creating official Rails skeleton in temporary directory and copying missing files...'\n"
+                    "    TMP_SKEL=\"$(mktemp -d)\"\n"
+                    "    trap 'rm -rf \"$TMP_SKEL\"' EXIT\n"
+                    "    rails new \"$TMP_SKEL\" --skip-git --skip-bundle\n"
+                    "    (cd \"$TMP_SKEL\" && find . -mindepth 1 | while read -r item; do\n"
+                    "        rel=\"${item#./}\"\n"
+                    "        if [ -d \"$item\" ]; then\n"
+                    "            mkdir -p \"$OLDPWD/$rel\"\n"
+                    "        elif [ ! -e \"$OLDPWD/$rel\" ]; then\n"
+                    "            mkdir -p \"$(dirname \"$OLDPWD/$rel\")\"\n"
+                    "            cp -p \"$item\" \"$OLDPWD/$rel\"\n"
+                    "        fi\n"
+                    "    done)\n"
+                    "fi\n"
+                    "bundle install\n"
+                    "bundle exec rails db:prepare\n"
+                    "bundle exec rails server\n"
+                )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Starting Rails Project: {display_title}...\n"
+                    "where ruby >nul 2>nul || (echo [ERROR] Ruby not found. Install Ruby from https://rubyinstaller.org/ & pause & exit /b 1)\n"
+                    "where bundle >nul 2>nul || (echo [ERROR] Bundler not found. Run: gem install bundler & pause & exit /b 1)\n"
+                    "if not exist bin\\rails (\n"
+                    "    where rails >nul 2>nul || (echo [ERROR] Rails CLI not found. Run: gem install rails & pause & exit /b 1)\n"
+                    "    set \"TMP_SKEL=%TEMP%\\rails_skel_%RANDOM%\"\n"
+                    "    call rails new \"%TMP_SKEL%\" --skip-git --skip-bundle\n"
+                    "    robocopy \"%TMP_SKEL%\" \".\" /E /XC /XN /XO >nul\n"
+                    "    rmdir /s /q \"%TMP_SKEL%\"\n"
+                    ")\n"
+                    "call bundle install\n"
+                    "call bundle exec rails db:prepare\n"
+                    "call bundle exec rails server\n"
+                    "pause\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = "/log/*\n/tmp/*\n/storage/*\n/db/*.sqlite3\n.env\n/node_modules/\n"
+
+        # 3. Django (keep existing behaviour + tool check)
+        elif stack == 'django':
             if "requirements.txt" not in all_files:
-                if any(k in all_files for k in ['models.py', 'views.py', 'manage.py']):
-                    new_files["requirements.txt"] = "django>=5.0,<6.0\nrequests>=2.31.0\n"
-                elif "main.py" in all_files:
-                    new_files["requirements.txt"] = "fastapi>=0.110.0\nuvicorn>=0.28.0\nrequests>=2.31.0\n"
-                else:
-                    new_files["requirements.txt"] = "requests>=2.31.0\n"
-
+                new_files["requirements.txt"] = "django>=5.0,<6.0\nrequests>=2.31.0\n"
             if "run.sh" not in all_files:
                 new_files["run.sh"] = (
                     "#!/usr/bin/env bash\n"
@@ -498,7 +726,16 @@ class AIHarnessPackager:
                     "        fi\n"
                     "    fi\n"
                     "done\n"
-                    "if [ -z \"$PY_BIN\" ]; then PY_BIN='python3'; fi\n\n"
+                    "if [ -z \"$PY_BIN\" ]; then\n"
+                    "    if command -v python3 >/dev/null 2>&1; then\n"
+                    "        PY_BIN='python3'\n"
+                    "    elif command -v python >/dev/null 2>&1; then\n"
+                    "        PY_BIN='python'\n"
+                    "    else\n"
+                    "        echo '[ERROR] Python 3 is not installed. Install Python 3 from https://www.python.org/downloads/'\n"
+                    "        exit 1\n"
+                    "    fi\n"
+                    "fi\n\n"
                     "if [ -d 'venv' ] && [ ! -f 'venv/bin/activate' ] && [ ! -f 'venv/Scripts/activate' ]; then\n"
                     "    rm -rf venv\n"
                     "fi\n"
@@ -507,283 +744,618 @@ class AIHarnessPackager:
                     "fi\n"
                     "source venv/bin/activate\n"
                     "pip install -r requirements.txt\n"
-                    + ("python manage.py makemigrations app || true\npython manage.py migrate\npython manage.py runserver 127.0.0.1:8000\n"
-                       if any("manage.py" in p or "models.py" in p for p in all_files)
-                       else "python main.py\n")
+                    "python manage.py makemigrations app || true\n"
+                    "python manage.py migrate\n"
+                    "python manage.py runserver 127.0.0.1:8000\n"
                 )
-
             if "run.bat" not in all_files:
                 new_files["run.bat"] = (
                     "@echo off\n"
                     f"echo Starting {display_title}...\n"
+                    "where python >nul 2>nul || (echo [ERROR] Python 3 not found. Install from https://www.python.org/downloads/ & pause & exit /b 1)\n"
                     "if not exist venv ( python -m venv venv )\n"
                     "call venv\\Scripts\\activate.bat\n"
                     "pip install -r requirements.txt\n"
-                    + ("python manage.py makemigrations app\npython manage.py migrate\npython manage.py runserver 127.0.0.1:8000\n"
-                       if any("manage.py" in p or "models.py" in p for p in all_files)
-                       else "python main.py\n")
-                    + "pause\n"
+                    "python manage.py makemigrations app\n"
+                    "python manage.py migrate\n"
+                    "python manage.py runserver 127.0.0.1:8000\n"
+                    "pause\n"
                 )
-
             if ".gitignore" not in all_files:
                 new_files[".gitignore"] = "venv/\n__pycache__/\n*.py[cod]\ndb.sqlite3\n*.log\n.DS_Store\n"
 
-        # 5. Ensure comprehensive, turnkey README.md exists
+        # 4. Android Kotlin
+        elif stack == 'android_kotlin':
+            if "run.sh" not in all_files:
+                new_files["run.sh"] = (
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Building & Installing Android Kotlin Project: {display_title}...'\n"
+                    "if [ -z \"${ANDROID_HOME:-}\" ] && [ -z \"${ANDROID_SDK_ROOT:-}\" ]; then\n"
+                    "    echo '[ERROR] Android SDK not found. Install Android Studio / SDK and set ANDROID_HOME or ANDROID_SDK_ROOT.'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "if [ ! -f \"./gradlew\" ]; then\n"
+                    "    if ! command -v gradle >/dev/null 2>&1; then\n"
+                    "        echo '[ERROR] Gradle is not installed and ./gradlew is missing. Install Gradle from https://gradle.org/install/'\n"
+                    "        exit 1\n"
+                    "    fi\n"
+                    "    echo 'Generating Gradle wrapper...'\n"
+                    "    gradle wrapper\n"
+                    "fi\n"
+                    "chmod +x ./gradlew\n"
+                    "./gradlew installDebug\n"
+                )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Building and Installing Android Kotlin Project: {display_title}...\n"
+                    "if \"%ANDROID_HOME%\"==\"\" if \"%ANDROID_SDK_ROOT%\"==\"\" (\n"
+                    "    echo [ERROR] Android SDK not found. Install Android Studio / SDK and set ANDROID_HOME.\n"
+                    "    pause\n"
+                    "    exit /b 1\n"
+                    ")\n"
+                    "if not exist gradlew.bat (\n"
+                    "    where gradle >nul 2>nul || (echo [ERROR] Gradle not found. Install Gradle from https://gradle.org/install/ & pause & exit /b 1)\n"
+                    "    call gradle wrapper\n"
+                    ")\n"
+                    "call gradlew.bat installDebug\n"
+                    "pause\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = ".gradle/\nbuild/\napp/build/\nlocal.properties\n*.iml\n.idea/\n*.apk\n*.aab\n"
+
+        # 5. iOS Swift
+        elif stack == 'ios_swift':
+            if "project.yml" not in all_files and not any(p.endswith('.pbxproj') for p in all_files):
+                safe_name = re.sub(r'[^a-zA-Z0-9]', '', display_title) or 'App'
+                new_files["project.yml"] = (
+                    f"name: {safe_name}\n"
+                    "options:\n"
+                    "  bundleIdPrefix: com.example\n"
+                    "targets:\n"
+                    f"  {safe_name}:\n"
+                    "    type: application\n"
+                    "    platform: iOS\n"
+                    "    deploymentTarget: \"16.0\"\n"
+                    "    sources: [.]\n"
+                )
+            if "run.sh" not in all_files:
+                new_files["run.sh"] = (
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Building iOS Swift Project: {display_title}...'\n"
+                    "if [ \"$(uname -s)\" != \"Darwin\" ]; then\n"
+                    "    echo '[ERROR] iOS Swift projects require macOS and Xcode. This OS is not macOS.'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "if ! command -v xcodebuild >/dev/null 2>&1; then\n"
+                    "    echo '[ERROR] Xcode Command Line Tools / Xcode not found. Install Xcode from the Mac App Store.'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "if ! ls -d *.xcodeproj >/dev/null 2>&1; then\n"
+                    "    if ! command -v xcodegen >/dev/null 2>&1; then\n"
+                    "        echo '[ERROR] No .xcodeproj found and XcodeGen is not installed. Run: brew install xcodegen'\n"
+                    "        exit 1\n"
+                    "    fi\n"
+                    "    echo 'Generating Xcode project via XcodeGen from project.yml...'\n"
+                    "    xcodegen generate --spec project.yml\n"
+                    "fi\n"
+                    "PROJ_FILE=\"$(ls -d *.xcodeproj | head -n 1)\"\n"
+                    "xcodebuild -project \"$PROJ_FILE\" -sdk iphonesimulator build\n"
+                )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    "echo [ERROR] iOS Swift projects require macOS and Xcode and cannot be built on Windows.\n"
+                    "pause\n"
+                    "exit /b 1\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = ".build/\nDerivedData/\n*.xcuserstate\n*.xcworkspace/xcuserdata/\n.DS_Store\n"
+
+        # 6. .NET / C#
+        elif stack == 'dotnet':
+            if "run.sh" not in all_files:
+                new_files["run.sh"] = (
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Starting .NET Project: {display_title}...'\n"
+                    "if ! command -v dotnet >/dev/null 2>&1; then\n"
+                    "    echo '[ERROR] .NET SDK is not installed. Install it from https://dotnet.microsoft.com/download'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "dotnet restore\n"
+                    "dotnet run\n"
+                )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Starting .NET Project: {display_title}...\n"
+                    "where dotnet >nul 2>nul || (echo [ERROR] .NET SDK not found. Install from https://dotnet.microsoft.com/download & pause & exit /b 1)\n"
+                    "dotnet restore\n"
+                    "dotnet run\n"
+                    "pause\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = "bin/\nobj/\n.vs/\n*.user\n*.suo\n"
+
+        # 7. Spring / Java (Maven, Gradle, or plain javac + java)
+        elif stack == 'spring_java':
+            has_maven = any(p.rsplit('/', 1)[-1].lower() == 'pom.xml' for p in all_files)
+            has_gradle = any(p.lower().endswith(('build.gradle', 'build.gradle.kts')) for p in all_files)
+            if has_maven:
+                if "run.sh" not in all_files:
+                    new_files["run.sh"] = (
+                        "#!/usr/bin/env bash\n"
+                        "set -e\n"
+                        f"echo 'Starting Maven / Spring Project: {display_title}...'\n"
+                        "if [ -f \"./mvnw\" ]; then\n"
+                        "    chmod +x ./mvnw\n"
+                        "    ./mvnw spring-boot:run\n"
+                        "else\n"
+                        "    if ! command -v mvn >/dev/null 2>&1; then\n"
+                        "        echo '[ERROR] Maven (mvn) is not installed. Install Maven from https://maven.apache.org/install.html'\n"
+                        "        exit 1\n"
+                        "    fi\n"
+                        "    mvn spring-boot:run\n"
+                        "fi\n"
+                    )
+                if "run.bat" not in all_files:
+                    new_files["run.bat"] = (
+                        "@echo off\n"
+                        f"echo Starting Maven / Spring Project: {display_title}...\n"
+                        "if exist mvnw.cmd (\n"
+                        "    call mvnw.cmd spring-boot:run\n"
+                        ") else (\n"
+                        "    where mvn >nul 2>nul || (echo [ERROR] Maven not found. Install from https://maven.apache.org/ & pause & exit /b 1)\n"
+                        "    call mvn spring-boot:run\n"
+                        ")\n"
+                        "pause\n"
+                    )
+            elif has_gradle:
+                if "run.sh" not in all_files:
+                    new_files["run.sh"] = (
+                        "#!/usr/bin/env bash\n"
+                        "set -e\n"
+                        f"echo 'Starting Gradle / Java Project: {display_title}...'\n"
+                        "if [ -f \"./gradlew\" ]; then\n"
+                        "    chmod +x ./gradlew\n"
+                        "    ./gradlew bootRun || ./gradlew run\n"
+                        "else\n"
+                        "    if ! command -v gradle >/dev/null 2>&1; then\n"
+                        "        echo '[ERROR] Gradle is not installed. Install Gradle from https://gradle.org/install/'\n"
+                        "        exit 1\n"
+                        "    fi\n"
+                        "    gradle bootRun || gradle run\n"
+                        "fi\n"
+                    )
+                if "run.bat" not in all_files:
+                    new_files["run.bat"] = (
+                        "@echo off\n"
+                        f"echo Starting Gradle / Java Project: {display_title}...\n"
+                        "if exist gradlew.bat (\n"
+                        "    call gradlew.bat bootRun\n"
+                        ") else (\n"
+                        "    where gradle >nul 2>nul || (echo [ERROR] Gradle not found. Install from https://gradle.org/install/ & pause & exit /b 1)\n"
+                        "    call gradle bootRun\n"
+                        ")\n"
+                        "pause\n"
+                    )
+            else:
+                main_class = cls._find_java_main_class(all_files)
+                if "run.sh" not in all_files:
+                    new_files["run.sh"] = (
+                        "#!/usr/bin/env bash\n"
+                        "set -e\n"
+                        f"echo 'Compiling and running Java Project: {display_title}...'\n"
+                        "if ! command -v javac >/dev/null 2>&1 || ! command -v java >/dev/null 2>&1; then\n"
+                        "    echo '[ERROR] Java JDK (javac/java) is not installed. Install OpenJDK from https://adoptium.net/'\n"
+                        "    exit 1\n"
+                        "fi\n"
+                        "mkdir -p out\n"
+                        "javac -d out $(find . -name '*.java')\n"
+                        f"java -cp out {main_class}\n"
+                    )
+                if "run.bat" not in all_files:
+                    new_files["run.bat"] = (
+                        "@echo off\n"
+                        f"echo Compiling and running Java Project: {display_title}...\n"
+                        "where javac >nul 2>nul || (echo [ERROR] Java JDK not found. Install OpenJDK from https://adoptium.net/ & pause & exit /b 1)\n"
+                        "if not exist out mkdir out\n"
+                        "for /r %%f in (*.java) do javac -d out \"%%f\"\n"
+                        f"java -cp out {main_class}\n"
+                        "pause\n"
+                    )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = "target/\nbuild/\nout/\n.gradle/\n*.class\n*.jar\n.idea/\n"
+
+        # 8. Plain PHP
+        elif stack == 'php':
+            has_public = any(p.startswith('public/') for p in all_files)
+            php_cmd = "php -S localhost:8000 -t public" if has_public else "php -S localhost:8000"
+            if "run.sh" not in all_files:
+                new_files["run.sh"] = (
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Starting PHP Project: {display_title}...'\n"
+                    "if ! command -v php >/dev/null 2>&1; then\n"
+                    "    echo '[ERROR] PHP is not installed. Install PHP from https://www.php.net/downloads'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "if [ -f \"composer.json\" ] && command -v composer >/dev/null 2>&1; then\n"
+                    "    composer install --no-interaction\n"
+                    "fi\n"
+                    f"{php_cmd}\n"
+                )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Starting PHP Project: {display_title}...\n"
+                    "where php >nul 2>nul || (echo [ERROR] PHP not found. Install from https://www.php.net/downloads & pause & exit /b 1)\n"
+                    f"{php_cmd}\n"
+                    "pause\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = "vendor/\n.env\n*.log\n"
+
+        # 9. Plain Ruby
+        elif stack == 'ruby':
+            rb_files = sorted(p for p in all_files if p.endswith('.rb'))
+            entry_rb = next((c for c in ('app.rb', 'main.rb', 'server.rb') if c in all_files), rb_files[0] if rb_files else 'main.rb')
+            if "run.sh" not in all_files:
+                new_files["run.sh"] = (
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Starting Ruby Project: {display_title}...'\n"
+                    "if ! command -v ruby >/dev/null 2>&1; then\n"
+                    "    echo '[ERROR] Ruby is not installed. Install Ruby from https://www.ruby-lang.org/en/downloads/'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "if [ -f \"Gemfile\" ]; then\n"
+                    "    if ! command -v bundle >/dev/null 2>&1; then\n"
+                    "        echo '[ERROR] Bundler is not installed. Run: gem install bundler'\n"
+                    "        exit 1\n"
+                    "    fi\n"
+                    "    bundle install\n"
+                    f"    bundle exec ruby {entry_rb}\n"
+                    "else\n"
+                    f"    ruby {entry_rb}\n"
+                    "fi\n"
+                )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Starting Ruby Project: {display_title}...\n"
+                    "where ruby >nul 2>nul || (echo [ERROR] Ruby not found. Install from https://rubyinstaller.org/ & pause & exit /b 1)\n"
+                    f"ruby {entry_rb}\n"
+                    "pause\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = ".bundle/\nvendor/bundle/\n*.gem\n.env\n"
+
+        # 10. Go (keep existing behaviour + tool check)
+        elif stack == 'go':
+            if "go.mod" not in all_files:
+                new_files["go.mod"] = f"module {project_name.lower()}\n\ngo 1.22\n"
+            if "run.sh" not in all_files:
+                new_files["run.sh"] = (
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Starting {display_title}...'\n"
+                    "if ! command -v go >/dev/null 2>&1; then\n"
+                    "    echo '[ERROR] Go is not installed. Install Go from https://go.dev/dl/'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "go run .\n"
+                )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Starting {display_title}...\n"
+                    "where go >nul 2>nul || (echo [ERROR] Go not found. Install from https://go.dev/dl/ & pause & exit /b 1)\n"
+                    "go run .\n"
+                    "pause\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = "*.exe\n*.exe~\n*.dll\n*.so\n*.dylib\n"
+
+        # 11. Rust (keep existing behaviour + tool check)
+        elif stack == 'rust':
+            if "Cargo.toml" not in all_files:
+                new_files["Cargo.toml"] = (
+                    f"[package]\nname = \"{project_name.lower()}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n"
+                )
+            if "run.sh" not in all_files:
+                new_files["run.sh"] = (
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Starting {display_title}...'\n"
+                    "if ! command -v cargo >/dev/null 2>&1; then\n"
+                    "    echo '[ERROR] Rust/Cargo is not installed. Install from https://rustup.rs/'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "cargo run\n"
+                )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Starting {display_title}...\n"
+                    "where cargo >nul 2>nul || (echo [ERROR] Rust/Cargo not found. Install from https://rustup.rs/ & pause & exit /b 1)\n"
+                    "cargo run\n"
+                    "pause\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = "target/\nCargo.lock\n"
+
+        # 12. C / C++
+        elif stack == 'c_cpp':
+            has_cmake = any(p.rsplit('/', 1)[-1] == 'CMakeLists.txt' for p in all_files)
+            has_make = any(p.rsplit('/', 1)[-1].lower() == 'makefile' for p in all_files)
+            is_cpp = any(p.endswith(('.cpp', '.cc', '.cxx', '.hpp', '.hxx')) for p in all_files)
+            compiler = 'g++' if is_cpp else 'gcc'
+            src_ext = '*.cpp' if is_cpp else '*.c'
+            if "run.sh" not in all_files:
+                if has_cmake:
+                    new_files["run.sh"] = (
+                        "#!/usr/bin/env bash\n"
+                        "set -e\n"
+                        f"echo 'Building C/C++ Project with CMake: {display_title}...'\n"
+                        "if ! command -v cmake >/dev/null 2>&1; then\n"
+                        "    echo '[ERROR] CMake is not installed. Install CMake from https://cmake.org/download/'\n"
+                        "    exit 1\n"
+                        "fi\n"
+                        "cmake -S . -B build\n"
+                        "cmake --build build\n"
+                    )
+                elif has_make:
+                    new_files["run.sh"] = (
+                        "#!/usr/bin/env bash\n"
+                        "set -e\n"
+                        f"echo 'Building C/C++ Project with Make: {display_title}...'\n"
+                        "if ! command -v make >/dev/null 2>&1; then\n"
+                        "    echo '[ERROR] make is not installed. Install build-essential / Xcode Command Line Tools.'\n"
+                        "    exit 1\n"
+                        "fi\n"
+                        "make\n"
+                    )
+                else:
+                    new_files["run.sh"] = (
+                        "#!/usr/bin/env bash\n"
+                        "set -e\n"
+                        f"echo 'Compiling and running C/C++ Project: {display_title}...'\n"
+                        f"if ! command -v {compiler} >/dev/null 2>&1; then\n"
+                        f"    echo '[ERROR] {compiler} is not installed. Install GCC/G++ (e.g. build-essential).'\n"
+                        "    exit 1\n"
+                        "fi\n"
+                        f"{compiler} $(find . -name '{src_ext}') -o app\n"
+                        "./app\n"
+                    )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Building C/C++ Project: {display_title}...\n"
+                    + (
+                        "where cmake >nul 2>nul || (echo [ERROR] CMake not found. Install from https://cmake.org/ & pause & exit /b 1)\ncmake -S . -B build\ncmake --build build\n"
+                        if has_cmake else
+                        ("where make >nul 2>nul || (echo [ERROR] make not found. Install MinGW / MSYS2 & pause & exit /b 1)\nmake\n"
+                         if has_make else
+                         f"where {compiler} >nul 2>nul || (echo [ERROR] {compiler} not found. Install MinGW-w64 & pause & exit /b 1)\n{compiler} {src_ext} -o app.exe\napp.exe\n")
+                    )
+                    + "pause\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = "build/\n*.o\n*.obj\n*.exe\napp\n"
+
+        # 13. Python (Flask / FastAPI / plain Python - run the entry file that actually exists)
+        elif stack == 'python':
+            run_unix, run_win, entry_file = cls._find_python_entry(all_files)
+            if "requirements.txt" not in all_files:
+                if 'uvicorn' in run_unix:
+                    new_files["requirements.txt"] = "fastapi>=0.110.0\nuvicorn>=0.28.0\nrequests>=2.31.0\n"
+                elif any('Flask(' in (c or '') for p, c in all_files.items() if p.endswith('.py')):
+                    new_files["requirements.txt"] = "flask>=3.0.0\nrequests>=2.31.0\n"
+                else:
+                    new_files["requirements.txt"] = "requests>=2.31.0\n"
+            if "run.sh" not in all_files:
+                new_files["run.sh"] = (
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Starting {display_title}...'\n\n"
+                    "PY_BIN=''\n"
+                    "for cand in python3.13 python3.12 python3.11 python3 python; do\n"
+                    "    if command -v \"$cand\" >/dev/null 2>&1; then\n"
+                    "        if \"$cand\" -c 'import ensurepip' >/dev/null 2>&1; then\n"
+                    "            PY_BIN=\"$cand\"\n"
+                    "            break\n"
+                    "        fi\n"
+                    "    fi\n"
+                    "done\n"
+                    "if [ -z \"$PY_BIN\" ]; then\n"
+                    "    if command -v python3 >/dev/null 2>&1; then\n"
+                    "        PY_BIN='python3'\n"
+                    "    elif command -v python >/dev/null 2>&1; then\n"
+                    "        PY_BIN='python'\n"
+                    "    else\n"
+                    "        echo '[ERROR] Python 3 is not installed. Install Python 3 from https://www.python.org/downloads/'\n"
+                    "        exit 1\n"
+                    "    fi\n"
+                    "fi\n\n"
+                    "if [ -d 'venv' ] && [ ! -f 'venv/bin/activate' ] && [ ! -f 'venv/Scripts/activate' ]; then\n"
+                    "    rm -rf venv\n"
+                    "fi\n"
+                    "if [ ! -d 'venv' ]; then\n"
+                    "    \"$PY_BIN\" -m venv venv || python3 -m venv venv || python -m venv venv\n"
+                    "fi\n"
+                    "source venv/bin/activate\n"
+                    "pip install -r requirements.txt\n"
+                    f"{run_unix}\n"
+                )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Starting {display_title}...\n"
+                    "where python >nul 2>nul || (echo [ERROR] Python 3 not found. Install from https://www.python.org/downloads/ & pause & exit /b 1)\n"
+                    "if not exist venv ( python -m venv venv )\n"
+                    "call venv\\Scripts\\activate.bat\n"
+                    "pip install -r requirements.txt\n"
+                    f"{run_win}\n"
+                    "pause\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = "venv/\n__pycache__/\n*.py[cod]\ndb.sqlite3\n*.log\n.DS_Store\n"
+
+        # 14. Node.js / JS / TS / React / Vue / Svelte
+        elif stack == 'node':
+            if "package.json" not in all_files:
+                entry_js = "server.js" if "server.js" in all_files else "index.js"
+                new_files["package.json"] = json.dumps({
+                    "name": project_name.lower(),
+                    "version": "1.0.0",
+                    "description": f"{display_title} generated by DevDialogue AI",
+                    "main": entry_js,
+                    "scripts": {
+                        "start": f"node {entry_js}",
+                        "dev": f"nodemon {entry_js}" if entry_js == "server.js" else f"node {entry_js}"
+                    },
+                    "dependencies": {
+                        "express": "^4.19.2",
+                        "cors": "^2.8.5"
+                    }
+                }, indent=2)
+            node_cmd = cls._find_node_script({**all_files, **new_files})
+            if "run.sh" not in all_files:
+                new_files["run.sh"] = (
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Starting {display_title}...'\n"
+                    "if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then\n"
+                    "    echo '[ERROR] Node.js and npm are required. Install Node.js from https://nodejs.org/'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                    "npm install\n"
+                    f"{node_cmd}\n"
+                )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Starting {display_title}...\n"
+                    "where npm >nul 2>nul || (echo [ERROR] Node.js/npm not found. Install from https://nodejs.org/ & pause & exit /b 1)\n"
+                    "call npm install\n"
+                    f"call {node_cmd}\n"
+                    "pause\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = "node_modules/\ndist/\nbuild/\n.env\n*.log\n.DS_Store\n"
+
+        # 15. Static HTML
+        elif stack == 'static_html':
+            if "run.sh" not in all_files:
+                new_files["run.sh"] = (
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f"echo 'Serving Static HTML Project: {display_title}...'\n"
+                    "if command -v python3 >/dev/null 2>&1; then\n"
+                    "    echo 'Serving at http://127.0.0.1:8000'\n"
+                    "    python3 -m http.server 8000\n"
+                    "elif command -v python >/dev/null 2>&1; then\n"
+                    "    echo 'Serving at http://127.0.0.1:8000'\n"
+                    "    python -m http.server 8000\n"
+                    "elif command -v open >/dev/null 2>&1 && [ -f \"index.html\" ]; then\n"
+                    "    open index.html\n"
+                    "elif command -v xdg-open >/dev/null 2>&1 && [ -f \"index.html\" ]; then\n"
+                    "    xdg-open index.html\n"
+                    "else\n"
+                    "    echo '[ERROR] Python 3 is not installed to run a local server. Install Python 3 or open index.html in your browser.'\n"
+                    "    exit 1\n"
+                    "fi\n"
+                )
+            if "run.bat" not in all_files:
+                new_files["run.bat"] = (
+                    "@echo off\n"
+                    f"echo Opening Static HTML Project: {display_title}...\n"
+                    "where python >nul 2>nul\n"
+                    "if %errorlevel% equ 0 (\n"
+                    "    echo Serving at http://127.0.0.1:8000\n"
+                    "    python -m http.server 8000\n"
+                    ") else if exist index.html (\n"
+                    "    start index.html\n"
+                    ") else (\n"
+                    "    echo [ERROR] Python not found and index.html missing. Install Python from https://www.python.org/\n"
+                    "    exit /b 1\n"
+                    ")\n"
+                    "pause\n"
+                )
+            if ".gitignore" not in all_files:
+                new_files[".gitignore"] = ".DS_Store\nThumbs.db\n*.log\n"
+
+        # 16. Unknown: README only! Never create fake Python scripts or manifests.
+        else:
+            pass
+
+        # Ensure turnkey README.md exists (never overwrite an existing generated README.md)
         all_final_files = {**existing_files, **new_files}
-        new_files["README.md"] = cls._build_turnkey_readme(
-            display_title=display_title,
-            all_files=all_final_files,
-            has_dart=has_dart,
-            has_py=has_py,
-            has_js=has_js,
-            has_go=has_go,
-            has_rust=has_rust
-        )
+        if "README.md" not in existing_files:
+            new_files["README.md"] = cls._build_turnkey_readme(
+                display_title=display_title,
+                all_files=all_final_files,
+                stack=stack,
+            )
 
     @classmethod
-    def _build_turnkey_readme(cls, display_title: str, all_files: dict, has_dart: bool, has_py: bool, has_js: bool, has_go: bool, has_rust: bool) -> str:
+    def _build_turnkey_readme(cls, display_title: str, all_files: dict, stack: str = 'unknown', **kwargs) -> str:
         files_list = "\n".join([f"- `{p}`" for p in sorted(all_files.keys()) if p != "README.md"])
 
-        if has_dart:
-            return (
-                f"# {display_title}\n\n"
-                "Generated by **DevDialogue AI** — Lead Systems Architect.\n\n"
-                "This project is a complete, production-ready **Flutter (Dart)** application configured with Material 3 design and local state/persistence. It is packaged with 1-click launch scripts and is ready to run in **any IDE** (VS Code, Android Studio, IntelliJ) or terminal.\n\n"
-                "---\n\n"
-                "## Option 1: 1-Click Startup (Recommended)\n\n"
-                "- **macOS / Linux**:\n"
-                "  ```bash\n"
-                "  ./run.sh\n"
-                "  ```\n"
-                "- **Windows**:\n"
-                "  Double-click `run.bat` (or run `run.bat` in Command Prompt):\n"
-                "  ```cmd\n"
-                "  run.bat\n"
-                "  ```\n\n"
-                "*The runner script will verify your Flutter installation, download dependencies via `flutter pub get`, and launch the application immediately.*\n\n"
-                "---\n\n"
-                "## Option 2: Run in VS Code (Visual Studio Code)\n\n"
-                "1. **Open the project folder** in VS Code:\n"
-                "   `File > Open Folder...` and select this extracted directory.\n"
-                "2. **Install Flutter Extension**:\n"
-                "   If not already installed, install the official **Flutter** extension (by Dart Code) from the Extensions tab (`Ctrl+Shift+X`).\n"
-                "3. **Fetch Dependencies**:\n"
-                "   VS Code will prompt you to run `flutter pub get`, or you can open the integrated terminal (`Ctrl+` `) and run:\n"
-                "   ```bash\n"
-                "   flutter pub get\n"
-                "   ```\n"
-                "4. **Select a Target Device / Browser**:\n"
-                "   Click on the device selector in the bottom-right status bar (choose Chrome, Android Emulator, iOS Simulator, or Desktop).\n"
-                "5. **Launch the App**:\n"
-                "   Press **`F5`** (or go to `Run > Start Debugging`).\n\n"
-                "---\n\n"
-                "## Option 3: Run in Android Studio / IntelliJ\n\n"
-                "1. Open Android Studio and choose **Open** to select this project directory.\n"
-                "2. If prompted, click **Get dependencies** (or run `flutter pub get` in the built-in terminal).\n"
-                "3. Select your desired emulator or connected device from the device dropdown at the top.\n"
-                "4. Click the green **Play (▶)** button to launch.\n\n"
-                "---\n\n"
-                "## Option 4: Manual Terminal Run (Step-by-Step)\n\n"
-                "1. **Ensure Flutter is installed**:\n"
-                "   ```bash\n"
-                "   flutter doctor\n"
-                "   ```\n"
-                "2. **Install dependencies**:\n"
-                "   ```bash\n"
-                "   flutter pub get\n"
-                "   ```\n"
-                "3. **Run automated test suite**:\n"
-                "   ```bash\n"
-                "   flutter test\n"
-                "   ```\n"
-                "4. **Launch the application**:\n"
-                "   - To run on your default connected device / emulator:\n"
-                "     ```bash\n"
-                "     flutter run\n"
-                "     ```\n"
-                "   - To run directly in your web browser (Chrome):\n"
-                "     ```bash\n"
-                "     flutter run -d chrome\n"
-                "     ```\n\n"
-                "---\n\n"
-                "## Architecture & File Breakdown\n\n"
-                f"{files_list}\n\n"
-                "- **`pubspec.yaml`**: The primary Flutter package manifest declaring dependencies (like `shared_preferences`, `cupertino_icons`) and asset configurations.\n"
-                "- **`lib/main.dart`**: Application entrypoint configuring the Material 3 color scheme and root widget hierarchy.\n"
-                "- **`lib/screens/`**: UI screens and user interaction views.\n"
-                "- **`lib/widgets/`**: Reusable component widgets.\n"
-                "- **`lib/models/`**: Domain models and JSON serialization logic.\n"
-                "- **`test/widget_test.dart`**: Automated widget smoke tests.\n"
-                "- **`run.sh` / `run.bat`**: 1-click startup automation for Unix and Windows.\n\n"
-                "---\n\n"
-                "## Troubleshooting\n\n"
-                "- **\"flutter: command not found\"**:\n"
-                "  Make sure the Flutter SDK is installed and added to your system's PATH. See [Flutter Installation Guide](https://flutter.dev/docs/get-started/install).\n"
-                "- **\"No connected devices found\"**:\n"
-                "  Run `flutter run -d chrome` to launch the app inside Google Chrome without needing a mobile emulator.\n"
-            )
+        stack_meta = {
+            'flutter': ('Flutter (Dart)', './run.sh', 'flutter pub get && flutter run'),
+            'laravel': ('Laravel (PHP)', './run.sh', 'composer install && php artisan serve'),
+            'rails': ('Ruby on Rails', './run.sh', 'bundle install && bundle exec rails server'),
+            'django': ('Python (Django)', './run.sh', 'python manage.py migrate && python manage.py runserver 127.0.0.1:8000'),
+            'python': ('Python', './run.sh', cls._find_python_entry(all_files)[0]),
+            'node': ('Node.js', './run.sh', f"npm install && {cls._find_node_script(all_files)}"),
+            'static_html': ('Static HTML', './run.sh', 'python3 -m http.server 8000'),
+            'spring_java': ('Java / Spring', './run.sh', 'mvn spring-boot:run (or ./gradlew bootRun / javac + java)'),
+            'php': ('PHP', './run.sh', 'php -S localhost:8000'),
+            'ruby': ('Ruby', './run.sh', 'ruby main.rb'),
+            'dotnet': ('.NET (C#)', './run.sh', 'dotnet restore && dotnet run'),
+            'android_kotlin': ('Android (Kotlin)', './run.sh', './gradlew installDebug'),
+            'ios_swift': ('iOS (Swift)', './run.sh', 'xcodegen generate && xcodebuild'),
+            'go': ('Go (Golang)', './run.sh', 'go run .'),
+            'rust': ('Rust', './run.sh', 'cargo run'),
+            'c_cpp': ('C / C++', './run.sh', 'make / cmake --build build / gcc'),
+        }
 
-        elif has_py:
-            is_django = any("manage.py" in p or "models.py" in p for p in all_files)
-            run_cmd = "python manage.py runserver 127.0.0.1:8000" if is_django else "python main.py"
-            migration_step = (
-                "4. **Apply database migrations**:\n"
-                "   ```bash\n"
-                "   python manage.py makemigrations app\n"
-                "   python manage.py migrate\n"
-                "   ```\n"
-                "5. "
-            ) if is_django else "4. "
+        if stack == 'unknown' or stack not in stack_meta:
             return (
                 f"# {display_title}\n\n"
                 "Generated by **DevDialogue AI** — Lead Systems Architect.\n\n"
-                "This project is a complete, runnable **Python** application configured with turnkey dependencies and virtual environment scripts.\n\n"
-                "---\n\n"
-                "## Option 1: 1-Click Startup (Recommended)\n\n"
-                "- **macOS / Linux**:\n"
-                "  ```bash\n"
-                "  ./run.sh\n"
-                "  ```\n"
-                "- **Windows**:\n"
-                "  Double-click `run.bat` or run in Command Prompt:\n"
-                "  ```cmd\n"
-                "  run.bat\n"
-                "  ```\n\n"
-                "*The runner script will automatically create a clean virtual environment (`venv`), install dependencies from `requirements.txt`, apply database migrations (if applicable), and launch the application.*\n\n"
-                "---\n\n"
-                "## Option 2: Open in Any IDE (VS Code / PyCharm / Cursor)\n\n"
-                "1. Open this extracted folder in your IDE (`File > Open Folder`).\n"
-                "2. Create and activate a virtual environment:\n"
-                "   ```bash\n"
-                "   python3 -m venv venv\n"
-                "   source venv/bin/activate       # On Windows: venv\\Scripts\\activate\n"
-                "   ```\n"
-                "3. Install dependencies:\n"
-                "   ```bash\n"
-                "   pip install -r requirements.txt\n"
-                "   ```\n"
-                f"{migration_step}**Start the application**:\n"
-                "   ```bash\n"
-                f"   {run_cmd}\n"
-                "   ```\n\n"
-                "---\n\n"
-                "## Architecture & File Breakdown\n\n"
-                f"{files_list}\n"
-            )
-
-        elif has_js:
-            return (
-                f"# {display_title}\n\n"
-                "Generated by **DevDialogue AI** — Lead Systems Architect.\n\n"
-                "This project is a complete **Node.js** application ready to run in any IDE or terminal.\n\n"
-                "---\n\n"
-                "## Option 1: 1-Click Startup (Recommended)\n\n"
-                "- **macOS / Linux**:\n"
-                "  ```bash\n"
-                "  ./run.sh\n"
-                "  ```\n"
-                "- **Windows**:\n"
-                "  Double-click `run.bat` or run:\n"
-                "  ```cmd\n"
-                "  run.bat\n"
-                "  ```\n\n"
-                "---\n\n"
-                "## Option 2: Manual Terminal Run\n\n"
-                "1. Install dependencies:\n"
-                "   ```bash\n"
-                "   npm install\n"
-                "   ```\n"
-                "2. Start development server:\n"
-                "   ```bash\n"
-                "   npm start\n"
-                "   ```\n\n"
-                "---\n\n"
-                "## Architecture & File Breakdown\n\n"
-                f"{files_list}\n"
-            )
-
-        elif has_go:
-            return (
-                f"# {display_title}\n\n"
-                "Generated by **DevDialogue AI** — Lead Systems Architect.\n\n"
-                "This project is a complete, runnable **Go (Golang)** application ready to run in any IDE or terminal.\n\n"
-                "---\n\n"
-                "## Option 1: 1-Click Startup (Recommended)\n\n"
-                "- **macOS / Linux**:\n"
-                "  ```bash\n"
-                "  ./run.sh\n"
-                "  ```\n"
-                "- **Windows**:\n"
-                "  Double-click `run.bat` or run in Command Prompt:\n"
-                "  ```cmd\n"
-                "  run.bat\n"
-                "  ```\n\n"
-                "---\n\n"
-                "## Option 2: Run in VS Code / GoLand\n\n"
-                "1. Open this folder in your IDE.\n"
-                "2. Ensure the Go extension / SDK is enabled.\n"
-                "3. Run automated tests:\n"
-                "   ```bash\n"
-                "   go test ./...\n"
-                "   ```\n"
-                "4. Start the app:\n"
-                "   ```bash\n"
-                "   go run main.go\n"
-                "   ```\n\n"
-                "---\n\n"
-                "## Architecture & File Breakdown\n\n"
-                f"{files_list}\n"
-            )
-
-        elif has_rust:
-            return (
-                f"# {display_title}\n\n"
-                "Generated by **DevDialogue AI** — Lead Systems Architect.\n\n"
-                "This project is a complete, runnable **Rust** application configured with Cargo.\n\n"
-                "---\n\n"
-                "## Option 1: 1-Click Startup (Recommended)\n\n"
-                "- **macOS / Linux**:\n"
-                "  ```bash\n"
-                "  ./run.sh\n"
-                "  ```\n"
-                "- **Windows**:\n"
-                "  Double-click `run.bat` or run in Command Prompt:\n"
-                "  ```cmd\n"
-                "  run.bat\n"
-                "  ```\n\n"
-                "---\n\n"
-                "## Option 2: Run via Cargo in Any IDE\n\n"
-                "1. Open this project directory in your IDE (VS Code with `rust-analyzer` or RustRover).\n"
-                "2. Run automated tests:\n"
-                "   ```bash\n"
-                "   cargo test\n"
-                "   ```\n"
-                "3. Compile and execute:\n"
-                "   ```bash\n"
-                "   cargo run\n"
-                "   ```\n\n"
-                "---\n\n"
-                "## Architecture & File Breakdown\n\n"
-                f"{files_list}\n"
-            )
-
-        else:
-            return (
-                f"# {display_title}\n\n"
-                "Generated by **DevDialogue AI** — Lead Systems Architect.\n\n"
-                "This project is fully packaged and ready to run in any IDE or terminal.\n\n"
-                "## Quick Start (1-Click Run)\n\n"
-                "- **macOS / Linux**:\n"
-                "  ```bash\n"
-                "  ./run.sh\n"
-                "  ```\n"
-                "- **Windows**:\n"
-                "  Double-click `run.bat` or run in Command Prompt:\n"
-                "  ```cmd\n"
-                "  run.bat\n"
-                "  ```\n\n"
                 "## Included Project Files\n\n"
                 f"{files_list}\n"
             )
+
+        label, one_click, manual_cmd = stack_meta[stack]
+        return (
+            f"# {display_title}\n\n"
+            "Generated by **DevDialogue AI** — Lead Systems Architect.\n\n"
+            f"This project is a complete **{label}** application ready to run in any IDE or terminal.\n\n"
+            "---\n\n"
+            "## Option 1: 1-Click Startup (Recommended)\n\n"
+            "- **macOS / Linux**:\n"
+            "  ```bash\n"
+            f"  {one_click}\n"
+            "  ```\n"
+            "- **Windows**:\n"
+            "  ```cmd\n"
+            "  run.bat\n"
+            "  ```\n\n"
+            "---\n\n"
+            "## Option 2: Manual Terminal Run\n\n"
+            "```bash\n"
+            f"{manual_cmd}\n"
+            "```\n\n"
+            "---\n\n"
+            "## Architecture & File Breakdown\n\n"
+            f"{files_list}\n"
+        )
 
 
